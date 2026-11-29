@@ -24,6 +24,10 @@ def executable_name() -> str:
 
 def main() -> int:
     separator = ";" if os.name == "nt" else ":"
+    
+
+    plugin_src = ROOT / "plugin" / "Tether.server.lua"
+    
     command = [
         sys.executable,
         "-m",
@@ -42,7 +46,7 @@ def main() -> int:
         "--paths",
         str(ROOT),
         "--add-data",
-        "plugin/Tether.server.lua%splugin" % separator,
+        f"{plugin_src}{separator}plugin",
         str(ROOT / "tether" / "__main__.py"),
     ]
     return subprocess.call(command, cwd=str(ROOT))
