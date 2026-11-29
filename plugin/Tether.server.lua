@@ -18,6 +18,11 @@ local TOP_BAR = 48
 local TAB_BAR = 48
 local MASK = string.rep("•", 12)
 
+local REQUEST_BUDGET = 400 -- Studio allows about 500 requests a minute; stay under it
+local BATCH_FILES = 100
+local BATCH_BYTES = 400000
+local PAGE_FILES = 100
+
 local ACCENT = Color3.fromRGB(99, 102, 241)
 local GREEN = Color3.fromRGB(34, 197, 94)
 local AMBER = Color3.fromRGB(245, 158, 11)
@@ -118,6 +123,9 @@ local needsResync = false
 local lastRetry = 0
 local lastHttpError = nil
 local pendingScheduled = false
+local requestTimes = {}
+local throttleLogged = false
+local batchSupported = true
 local activeTab = "sync"
 local serverInfo = { project = "", folder = "" }
 
@@ -1414,7 +1422,17 @@ end
 
 -- Talking to the server -----------------------------------------------------
 
-local function request(method, path, body)
+-- True when Studio (or something in between) says we are sending too many requests.
+local function isThrottled(err, status)
+	if status == 429 then
+		return true
+	end
+	local lower = string.lower(tostring(err or ""))
+	return string.find(lower, "exceeded", 1, true) ~= nil
+		or string.find(lower, "too many requests", 1, true) ~= nil
+end
+
+local function rawRequest(method, path, body)
 	local ok, response = pcall(function()
 		local headers = { ["X-Tether-Token"] = currentToken() }
 		local options = {
@@ -1453,8 +1471,91 @@ local function request(method, path, body)
 	return decoded, nil, status
 end
 
--- Sorts a failed request into "refused", "blocked", "offline", or "error".
+-- Waits here instead of letting a request fail and look like a lost connection.
+local function waitForBudget()
+	while running do
+		local now = os.time()
+		while #requestTimes > 0 and now - requestTimes[1] >= 60 do
+			table.remove(requestTimes, 1)
+		end
+		if #requestTimes < REQUEST_BUDGET then
+			throttleLogged = false
+			break
+		end
+		if not throttleLogged then
+			throttleLogged = true
+			addLog("info", "Pausing for Studio's request limit")
+		end
+		task.wait(math.max(1, 60 - (now - requestTimes[1])))
+	end
+	table.insert(requestTimes, os.time())
+end
+
+local function request(method, path, body)
+	local result, err, status
+	for _ = 1, 4 do
+		waitForBudget()
+		result, err, status = rawRequest(method, path, body)
+		if result ~= nil or not isThrottled(err, status) then
+			return result, err, status
+		end
+		-- Studio said slow down anyway: pause, then try again.
+		if not throttleLogged then
+			throttleLogged = true
+			addLog("info", "Pausing for Studio's request limit")
+		end
+		task.wait(15)
+	end
+	return result, err, status
+end
+
+
+-- Restore the connection/status helpers referenced by the sync code.
+local function storeInfo(info)
+	if type(info) == "table" then
+		serverInfo.project = type(info.project) == "string" and info.project or ""
+		serverInfo.folder = type(info.folder) == "string" and info.folder or ""
+	else
+		serverInfo.project = ""
+		serverInfo.folder = ""
+	end
+	updateGui()
+end
+
+local function refreshInfo()
+	local info = request("GET", "/health")
+	if info then
+		storeInfo(info)
+		return true
+	end
+	storeInfo(nil)
+	return false
+end
+
+local function setLink(kind)
+	linkState = kind
+	serverDown = kind ~= "online"
+	problem = (kind == "refused" or kind == "blocked") and kind or nil
+	if kind == "online" then
+		serverFound = true
+	end
+	updateGui()
+end
+
+local function markOnline()
+	linkState = "online"
+	serverDown = false
+	serverFound = true
+	problem = nil
+	lastHttpError = nil
+	updateGui()
+end
+
+-- Sorts a failed request into "throttled", "refused", "blocked", "offline", or "error".
 local function classify(err, status)
+	if isThrottled(err, status) then
+		return "throttled"
+	end
 	if status == 401 or status == 403 then
 		return "refused"
 	end
@@ -1470,79 +1571,12 @@ local function classify(err, status)
 	return "offline"
 end
 
--- Remembers the project name and folder the server reports (if it does).
-local function storeInfo(health)
-	local project, folder = "", ""
-	if type(health) == "table" then
-		if type(health.project) == "string" then
-			project = health.project
-		end
-		if type(health.folder) == "string" then
-			folder = health.folder
-		end
-	end
-	serverInfo.project = project
-	serverInfo.folder = folder
-end
-
-local function refreshInfo()
-	local health = request("GET", "/health")
-	if type(health) == "table" then
-		storeInfo(health)
-		updateGui()
-	end
-end
-
--- Logs only when the connection state actually changes.
-local function setLink(state)
-	if linkState == state then
-		return
-	end
-	local previous = linkState
-	linkState = state
-
-	if state == "online" then
-		serverDown = false
-		problem = nil
-		lastHttpError = nil
-		local label = (hasBeenOnline and previous ~= nil) and "Reconnected" or "Connected"
-		addLog("success", label, address)
-		hasBeenOnline = true
-		hideToast()
-		task.spawn(refreshInfo)
-	else
-		serverDown = true
-		storeInfo(nil)
-		if initialized then
-			needsResync = true
-		end
-		if state == "refused" then
-			problem = "refused"
-			addLog("error", "Couldn't connect")
-		elseif state == "blocked" then
-			problem = "blocked"
-			addLog("error", "Connection blocked")
-		else
-			problem = nil
-			if hasBeenOnline then
-				addLog("error", "Connection lost")
-			elseif previous == nil then
-				addLog("info", "Waiting for Tether")
-			end
-		end
-	end
-	updateGui()
-end
-
-local function markOnline()
-	lastHttpError = nil
-	setLink("online")
-end
-
 local function handleRequestError(err, status)
 	debugLog(err)
 	local kind = classify(err, status)
-	if kind == "error" then
+	if kind == "throttled" then
+		return -- Studio's request limit, not a lost connection
+	elseif kind == "error" then
 		-- The server answered, but this one request failed.
 		if lastHttpError ~= status then
 			lastHttpError = status
@@ -1552,6 +1586,7 @@ local function handleRequestError(err, status)
 		setLink(kind)
 	end
 end
+
 
 -- Syncing scripts -----------------------------------------------------------
 
@@ -1613,32 +1648,53 @@ function connectScript(script)
 	}
 end
 
-function sendScript(script)
-	if not syncing or not script.Parent then
-		return false
+-- Sends scripts in a few large requests instead of one request each.
+local function sendItems(items)
+	if batchSupported then
+		local result, err, status = request("POST", "/studio-changes", { files = items })
+		if result then
+			return true
+		end
+		if status ~= 404 then
+			handleRequestError(err, status)
+			return false
+		end
+		batchSupported = false -- an older server: fall back to one at a time
 	end
-
-	local path = scriptToPath[script]
-	if not path then
-		refreshMapping()
-		path = scriptToPath[script]
+	for _, item in ipairs(items) do
+		local result, err, status = request("POST", "/studio-change", item)
+		if not result then
+			handleRequestError(err, status)
+			return false
+		end
 	end
-	if not path then
-		return false
-	end
-
-	local result, err, status = request("POST", "/studio-change", {
-		path = path,
-		content = script.Source,
-	})
-	if not result then
-		handleRequestError(err, status)
-		return false
-	end
-
-	markOnline()
-	addLog("sent", "Sent", path)
 	return true
+end
+
+local function sendScripts(list)
+	local items, bytes, sent = {}, 0, 0
+	for _, script in ipairs(list) do
+		local path = scriptToPath[script]
+		if path and script.Parent then
+			local source = script.Source
+			if #items >= BATCH_FILES or (#items > 0 and bytes + #source > BATCH_BYTES) then
+				if not sendItems(items) then
+					return false, sent
+				end
+				sent += #items
+				items, bytes = {}, 0
+			end
+			table.insert(items, { path = path, content = source })
+			bytes += #source
+		end
+	end
+	if #items > 0 then
+		if not sendItems(items) then
+			return false, sent
+		end
+		sent += #items
+	end
+	return true, sent
 end
 
 function queueSend(script)
@@ -1657,9 +1713,29 @@ function queueSend(script)
 		end
 		local batch = pending
 		pending = {}
+
+		local list = {}
+		local refreshed = false
 		for item in pairs(batch) do
 			if item.Parent then
-				sendScript(item)
+				if not scriptToPath[item] and not refreshed then
+					refreshMapping()
+					refreshed = true
+				end
+				table.insert(list, item)
+			end
+		end
+		if #list == 0 then
+			return
+		end
+
+		local ok, sent = sendScripts(list)
+		if ok then
+			markOnline()
+			if sent == 1 then
+				addLog("sent", "Sent", scriptToPath[list[1]])
+			elseif sent > 1 then
+				addLog("sent", "Sent", sent .. " scripts")
 			end
 		end
 	end)
@@ -1796,25 +1872,21 @@ end
 
 local function sendAll()
 	refreshMapping()
-	local count = 0
-
-	for script, path in pairs(scriptToPath) do
+	local list = {}
+	for script in pairs(scriptToPath) do
 		if script.Parent then
-			local result, err, status = request("POST", "/studio-change", {
-				path = path,
-				content = script.Source,
-			})
-			if not result then
-				handleRequestError(err, status)
-				return false
-			end
-			count += 1
+			table.insert(list, script)
 		end
 	end
 
+	local ok, sent = sendScripts(list)
+	if not ok then
+		return false
+	end
+
 	markOnline()
-	if count > 0 then
-		addLog("sent", "Sent", count .. (count == 1 and " script" or " scripts"))
+	if sent > 0 then
+		addLog("sent", "Sent", sent .. (sent == 1 and " script" or " scripts"))
 	end
 	return true
 end
@@ -1822,27 +1894,45 @@ end
 local function pullMissing()
 	refreshMapping()
 
-	local files, err, status = request("GET", "/files")
-	if not files then
-		handleRequestError(err, status)
-		return false
-	end
-	if type(files) ~= "table" then
-		return false
-	end
+	local created, offset = 0, 0
+	while syncing do
+		local data, err, status = request("GET", "/files?offset=" .. offset .. "&limit=" .. PAGE_FILES)
+		if not data then
+			handleRequestError(err, status)
+			return false
+		end
+		if type(data) ~= "table" then
+			return false
+		end
+		markOnline()
 
-	markOnline()
-	local created = 0
-	for _, file in ipairs(files) do
-		if type(file) == "table"
-			and type(file.path) == "string"
-			and type(file.content) == "string"
-			and not pathToScript[file.path]
-		then
-			if createFromPath(file.path, file.content) then
-				created += 1
+		-- A newer server answers a page at a time; an older one sends a plain list.
+		local files = data
+		local following = nil
+		if type(data.files) == "table" then
+			files = data.files
+			following = tonumber(data.next)
+		end
+
+		for _, file in ipairs(files) do
+			if type(file) == "table"
+				and type(file.path) == "string"
+				and type(file.content) == "string"
+				and not pathToScript[file.path]
+			then
+				if createFromPath(file.path, file.content) then
+					created += 1
+					if created % 50 == 0 then
+						task.wait()
+					end
+				end
 			end
 		end
+
+		if not following then
+			break
+		end
+		offset = following
 	end
 
 	if created > 0 then
@@ -1855,7 +1945,7 @@ local function initializeSync()
 	refreshMapping()
 	connectExistingScripts()
 
-	if not pullMissing() then
+	if not pullMissing() or not syncing then
 		return false
 	end
 	if not sendAll() then
@@ -1870,14 +1960,14 @@ local function applyChanges()
 	local changes, err, status = request("GET", "/changes")
 	if not changes then
 		handleRequestError(err, status)
-		return false
+		return false, 0
 	end
 	if type(changes) ~= "table" then
-		return false
+		return false, 0
 	end
 
 	markOnline()
-	for _, change in ipairs(changes) do
+	for index, change in ipairs(changes) do
 		if type(change) == "table"
 			and type(change.path) == "string"
 			and type(change.content) == "string"
@@ -1899,25 +1989,45 @@ local function applyChanges()
 				end
 			end
 		end
+		if index % 50 == 0 then
+			task.wait()
+		end
 	end
-	return true
+	return true, #changes
 end
 
 local function syncLoop(token)
+	local failures = 0
 	while syncing and token == syncToken do
 		local now = os.time()
 		if serverDown and now - lastRetry < 5 then
 			task.wait(1)
 		else
 			lastRetry = now
+			local pause = 1
 			if not initialized then
-				initializeSync()
-			elseif applyChanges() and needsResync then
-				-- Back online after a gap: send anything changed meanwhile.
-				needsResync = false
-				sendAll()
+				if initializeSync() then
+					failures = 0
+				else
+					-- Back off instead of starting over every second.
+					failures += 1
+					pause = math.min(30, 2 ^ failures)
+				end
+			else
+				local ok, count = applyChanges()
+				if ok then
+					failures = 0
+					if needsResync then
+						-- Back online after a gap: send anything changed meanwhile.
+						needsResync = false
+						sendAll()
+					end
+					if count > 0 then
+						pause = 0 -- more changes may be waiting
+					end
+				end
 			end
-			task.wait(1)
+			task.wait(pause)
 		end
 		updateGui()
 	end

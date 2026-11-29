@@ -23,6 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlsplit
 
 from . import VERSION
 from .paths import (
@@ -39,7 +40,10 @@ from .paths import (
 
 MAX_BODY_BYTES = 5 * 1024 * 1024
 MAX_CONTENT_BYTES = 5 * 1024 * 1024
-MAX_FILES = 5000
+MAX_FILES = 50_000
+MAX_PAGE_FILES = 200
+MAX_PAGE_BYTES = 400_000
+MAX_BATCH_FILES = 500
 MAX_PATH_LENGTH = 1024
 BAD_NAME_CHARS = set('\\:*?"<>|')
 
@@ -124,13 +128,20 @@ class SyncFolder:
         _, resolved = safe_path(self.root, relative)
         return resolved.read_text(encoding="utf-8")
 
-    def write(self, relative: str, content: str) -> Tuple[str, Path]:
+    def write_checked(self, relative: str, content: str) -> Tuple[str, Path, bool]:
+        """Write a script. The last value says whether the file really changed."""
         normalised, resolved = safe_path(self.root, relative)
         if not isinstance(content, str):
             raise InvalidPath("That content isn't valid.")
         encoded = content.encode("utf-8")
         if len(encoded) > MAX_CONTENT_BYTES:
             raise TooManyFiles("That script is too large.")
+        try:
+            if resolved.is_file() and resolved.stat().st_size == len(encoded):
+                if resolved.read_bytes() == encoded:
+                    return normalised, resolved, False  # already identical
+        except OSError:
+            pass
         resolved.parent.mkdir(parents=True, exist_ok=True)
         # Write beside the target, then rename, so a reader never sees half a file.
         fd, temp_name = tempfile.mkstemp(
@@ -148,7 +159,34 @@ class SyncFolder:
             except OSError:
                 pass
             raise
+        return normalised, resolved, True
+
+    def write(self, relative: str, content: str) -> Tuple[str, Path]:
+        normalised, resolved, _ = self.write_checked(relative, content)
         return normalised, resolved
+
+    def list_page(self, offset: int, limit: int, max_bytes: int):
+        """One page of files: (files, next offset or None, total)."""
+        paths = sorted(self._walk())
+        if len(paths) > MAX_FILES:
+            raise TooManyFiles("Too many files.")
+        total = len(paths)
+        files: List[Dict[str, str]] = []
+        used = 0
+        index = max(0, offset)
+        while index < total and len(files) < limit:
+            try:
+                normalised, resolved = safe_path(self.root, paths[index])
+                content = resolved.read_text(encoding="utf-8")
+            except (InvalidPath, OSError, UnicodeError):
+                index += 1
+                continue
+            if files and used + len(content) > max_bytes:
+                break
+            files.append({"path": normalised, "content": content})
+            used += len(content)
+            index += 1
+        return files, (index if index < total else None), total
 
     def snapshot(self) -> Dict[str, int]:
         result: Dict[str, int] = {}
@@ -195,25 +233,58 @@ class TetherApp:
     def list_files(self) -> List[Dict[str, str]]:
         return self.folder.list_files()
 
-    def write_file(self, relative: str, content: str) -> None:
-        normalised, resolved = self.folder.write(relative, content)
+    def _record_write(self, normalised: str, resolved: Path, content: str, changed: bool) -> None:
         try:
             mtime = resolved.stat().st_mtime_ns
         except OSError:
             mtime = 0
         with self.lock:
             self.snapshot[normalised] = mtime
-            self.self_writes[normalised] = content
+            if changed:
+                self.self_writes[normalised] = content
             # A Studio write wins over anything the watcher queued earlier.
             self.pending.pop(normalised, None)
-        LOGGER.info("Synced a script")
-        LOGGER.debug("Studio -> disk: %s", normalised)
 
-    def take_changes(self) -> List[Dict[str, str]]:
+    def write_file(self, relative: str, content: str) -> None:
+        normalised, resolved, changed = self.folder.write_checked(relative, content)
+        self._record_write(normalised, resolved, content, changed)
+        if changed:
+            LOGGER.info("Synced a script")
+            LOGGER.debug("Studio -> disk: %s", normalised)
+
+    def write_files(self, items) -> int:
+        """Write many scripts at once. Returns how many files actually changed."""
+        changed_count = 0
+        for relative, content in items:
+            try:
+                normalised, resolved, changed = self.folder.write_checked(relative, content)
+            except (InvalidPath, TooManyFiles, OSError):
+                continue  # one bad entry shouldn't drop the rest
+            self._record_write(normalised, resolved, content, changed)
+            if changed:
+                changed_count += 1
+        if changed_count:
+            LOGGER.info(
+                "Synced %d %s", changed_count, "script" if changed_count == 1 else "scripts"
+            )
+        return changed_count
+
+    def take_changes(
+        self, limit: int = MAX_PAGE_FILES, max_bytes: int = MAX_PAGE_BYTES
+    ) -> List[Dict[str, str]]:
+        """Hand out pending changes a page at a time; the rest wait."""
         with self.lock:
-            changes = list(self.pending.values())
-            self.pending.clear()
-        return changes
+            changes: List[Dict[str, str]] = []
+            used = 0
+            for path in list(self.pending):
+                change = self.pending[path]
+                size = len(change["content"])
+                if changes and (len(changes) >= limit or used + size > max_bytes):
+                    break
+                changes.append(change)
+                used += size
+                del self.pending[path]
+            return changes
 
     # -- disk watcher -----------------------------------------------------
     def scan_once(self) -> None:
@@ -292,27 +363,52 @@ class TetherHandler(BaseHTTPRequestHandler):
         try:
             self._check_browser_traffic()
             self._check_token()
-            path = self.path.split("?", 1)[0]
+            parts = urlsplit(self.path)
+            path = parts.path
+            query = parse_qs(parts.query)
+            app = self.server.app
             if method == "GET" and path == "/health":
                 self._json(200, {
                     "ok": True,
                     "version": VERSION,
-                    "port": self.server.app.port,
-                    "project": self.server.app.project,
-                    "folder": self.server.app.folder_label,
+                    "port": app.port,
+                    "project": getattr(app, "project", ""),
+                    "folder": getattr(app, "folder_label", ""),
                 })
             elif method == "GET" and path == "/files":
-                self._json(200, self.server.app.list_files())
+                if "offset" in query or "limit" in query:
+                    offset = self._number(query, "offset", 0, 0, 10_000_000)
+                    limit = self._number(query, "limit", MAX_PAGE_FILES, 1, MAX_PAGE_FILES)
+                    files, following, total = app.folder.list_page(offset, limit, MAX_PAGE_BYTES)
+                    self._json(200, {"files": files, "next": following, "total": total})
+                else:
+                    self._json(200, app.list_files())
             elif method == "GET" and path == "/changes":
-                self._json(200, self.server.app.take_changes())
+                self._json(200, app.take_changes())
             elif method == "POST" and path == "/studio-change":
                 body = self._read_json()
                 relative = body.get("path")
                 content = body.get("content")
                 if not isinstance(relative, str) or not isinstance(content, str):
                     raise _HTTPError(400, "That request isn't valid.")
-                self.server.app.write_file(relative, content)
+                app.write_file(relative, content)
                 self._json(200, {"ok": True})
+            elif method == "POST" and path == "/studio-changes":
+                body = self._read_json()
+                entries = body.get("files")
+                if not isinstance(entries, list) or len(entries) > MAX_BATCH_FILES:
+                    raise _HTTPError(400, "That request isn't valid.")
+                items = []
+                for entry in entries:
+                    if (
+                        not isinstance(entry, dict)
+                        or not isinstance(entry.get("path"), str)
+                        or not isinstance(entry.get("content"), str)
+                    ):
+                        raise _HTTPError(400, "That request isn't valid.")
+                    items.append((entry["path"], entry["content"]))
+                changed = app.write_files(items)
+                self._json(200, {"ok": True, "received": len(items), "changed": changed})
             else:
                 raise _HTTPError(404, "Not found.")
         except _HTTPError as exc:
@@ -324,6 +420,14 @@ class TetherHandler(BaseHTTPRequestHandler):
         except Exception:
             LOGGER.exception("Something went wrong")
             self._json(500, {"error": "Something went wrong."})
+
+    @staticmethod
+    def _number(query, name: str, default: int, low: int, high: int) -> int:
+        try:
+            value = int(query.get(name, [default])[0])
+        except (TypeError, ValueError):
+            raise _HTTPError(400, "That request isn't valid.")
+        return max(low, min(high, value))
 
     def _check_browser_traffic(self) -> None:
         if self.headers.get("Origin"):
