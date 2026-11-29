@@ -1,81 +1,85 @@
 # Tether
 
-Two-way script sync between a folder on your computer and Roblox Studio. Edit
-in your favorite editor or in Studio, and both stay in step.
+Tether synchronizes Roblox scripts between Roblox Studio and a folder on your
+computer, in both directions. It lets you write Luau in any editor, keep your
+scripts under version control, and still see every change in Studio as it
+happens.
 
-- **Two-way.** Changes flow from Studio to your files and back.
-- **Easy.** A few commands to set up, and no config file to write.
-- **Self-contained.** Installing keeps Tether's own copy, so you can delete the
-  download afterward.
-- **Safe by default.** Local-only, key-protected, and it never deletes your
-  scripts.
-- **Handy extras.** Multiple projects, backups, a log viewer, and optional
-  access from another computer.
+It consists of a small local server and a Studio plugin. Studio's hierarchy is
+mirrored as folders and `.lua` files, so a script in `ServerScriptService`
+appears as `ServerScriptService/Main.lua` on disk. Tether is written in Python
+using only the standard library.
 
-> Tether is an independent project. It is not affiliated with or endorsed by
-> Roblox or by the Rojo project.
+Tether is an independent project. It is not affiliated with or endorsed by
+Roblox or the Rojo project.
+
+## Features
+
+- Two-way sync of `Script`, `LocalScript`, and `ModuleScript` objects as
+  `.lua` files
+- Studio hierarchy preserved as folders, including GUI containers
+- Multiple projects, with one command to switch between them
+- Zip backups of a project's scripts
+- Optional access from another computer on the same network
+- A Studio window with a live activity feed that follows the Studio theme and
+  can be resized freely
+- Installation without administrator permission
 
 ## Requirements
 
 - Roblox Studio
-- Python 3.9 or newer (nothing else to install)
-- macOS or Windows. Linux works through compatibility layers such as Vinegar,
-  on a best-effort basis.
+- Python 3.9 or newer
+- macOS or Windows. Linux is supported on a best-effort basis through
+  compatibility layers such as Vinegar.
 
-You don't need administrator permission. Everything goes into folders you own.
+## Installation
 
-## Quick start
-
-**1. Install.** From the folder you downloaded Tether into:
+Download or clone this repository, then run the following from its folder:
 
 ```sh
 python3 -m tether install
 ```
 
-This copies the plugin into Studio's Plugins folder, creates the `tether`
-command, and gives Tether its own private copy of its code. Afterward you can
-**delete the folder you downloaded**. Then **open a new Terminal window** so
-the command is found.
+On Windows, use `python -m tether install`.
 
-Install doesn't choose a folder for you. That's the next step.
+The installer copies the plugin into Studio's Plugins folder, creates a
+`tether` command, and stores a private copy of Tether in your user data folder.
+After it finishes, the folder you installed from is no longer needed and can be
+deleted. Open a new terminal window so the command is available.
 
-**2. Choose your scripts folder.** Go to the folder you want to sync and run:
+The `tether` command is placed in `~/.local/bin` on macOS and Linux, and the
+installer adds that folder to your shell's `PATH` if necessary. On Windows the
+command lives in `%LOCALAPPDATA%\Tether\bin`, which the installer prints so you
+can add it to `PATH`. Nothing requires administrator permission.
+
+Single-file builds that do not need Python are attached to each GitHub release.
+Run one with the `install` argument to set Tether up.
+
+## Getting started
+
+Tether does not choose a sync folder for you. Change to the folder that should
+hold your scripts and run:
 
 ```sh
-cd ~/MyGame/scripts
 tether set folder
 ```
 
-**3. Start Tether.**
+Then start the server:
 
 ```sh
 tether start
 ```
 
-**4. Connect from Studio.** Restart Roblox Studio (plugins load when Studio
-starts), open the **Tether** window from the Plugins tab, and press
-**Connect**. The first time, Studio asks whether the plugin may make HTTP
-requests. Choose **Allow**.
+Restart Roblox Studio so it loads the plugin, open the Tether window from the
+Plugins tab, and select Connect. The first time, Studio asks whether the plugin
+may make HTTP requests; choose Allow.
 
-Tether doesn't start by itself after a restart, so run `tether start` whenever
-you sit down to work.
+The server runs in the background and stops when you restart your computer or
+run `tether stop`. Run `tether start` at the beginning of a work session.
 
-### Standalone download (no Python)
+## How syncing works
 
-Each GitHub release includes a single-file program. On macOS:
-
-```sh
-chmod +x ~/Downloads/tether-macos
-xattr -d com.apple.quarantine ~/Downloads/tether-macos
-~/Downloads/tether-macos install
-```
-
-The last command copies the program to `~/.local/bin/tether` and installs the
-plugin. Then continue from step 2 above.
-
-## How scripts map to files
-
-Each script becomes a `.lua` file, and its path follows its place in Studio.
+Each script becomes a `.lua` file whose path follows its location in Studio.
 Only services that contain scripts get a folder.
 
 ```
@@ -90,204 +94,202 @@ StarterGui/
       PlayButton.lua
 ```
 
-- **GUI objects** between a service and a script become folders named
-  `Name (ClassName)`. Only the scripts inside a GUI are synced, not its layout.
-- **Synced services:** ServerScriptService, ReplicatedStorage, ServerStorage,
-  StarterPlayer, StarterGui, StarterPack, ReplicatedFirst, and Workspace.
-- **Names** with `/ \ : * ? " < > |` get an underscore. If two scripts would
-  share a path, the later one gets `_2`, `_3`, and so on.
-- **New files on disk** become a `LocalScript` (StarterGui, StarterPlayer,
-  ReplicatedFirst), a `ModuleScript` (ReplicatedStorage, ServerStorage), or a
-  `Script` (everything else). Change the class in Studio if you need to.
-- Only `.lua` files are synced.
+The following services are synchronized: ServerScriptService,
+ReplicatedStorage, ServerStorage, StarterPlayer, StarterGui, StarterPack,
+ReplicatedFirst, and Workspace.
 
-### What happens when you connect
+GUI objects between a service and a script become folders named
+`Name (ClassName)`. Only scripts inside a GUI are synchronized, not its layout.
+Characters that are not allowed in file names (`/ \ : * ? " < > |`) are replaced
+with an underscore, and scripts that would share a path receive a numeric
+suffix (`_2`, `_3`).
 
-- Scripts that exist only on disk are created in Studio.
-- For a script that exists in both places, **Studio's copy replaces the file**.
-- Tether never deletes anything. Deleting a script on one side doesn't delete
-  it on the other, and a script deleted only in Studio comes back at the next
-  connect. To remove one for good, delete it in both places.
+A file created on disk becomes a `LocalScript` under StarterGui, StarterPlayer,
+or ReplicatedFirst, a `ModuleScript` under ReplicatedStorage or ServerStorage,
+and a `Script` elsewhere. The class can be changed in Studio afterwards.
 
-If you're unsure, run `tether backup` before connecting.
+### Conflicts and deletions
 
-## Commands
+When the plugin connects, scripts that exist only on disk are created in
+Studio. If a script exists in both places, the version in Studio replaces the
+file on disk. Run `tether backup` first if you are unsure which copy is newer.
 
-| Command | What it does |
+Tether never deletes scripts, in Studio or on disk. Removing a script on one
+side does not remove it on the other, and a script deleted only in Studio is
+restored the next time the plugin connects. To remove a script permanently,
+delete it in both places.
+
+## Command reference
+
+| Command | Description |
 |---|---|
-| `tether install` | Installs the plugin and the `tether` command, and keeps a private copy of Tether |
-| `tether start` | Starts Tether in the background |
-| `tether run` | Runs Tether in this terminal (`Ctrl+C` stops it) |
-| `tether stop` | Stops Tether |
-| `tether status` | Shows whether Tether and the plugin are set up |
-| `tether doctor` | Checks everything and says what's wrong |
-| `tether set` | Shows the current settings |
-| `tether set port <number>` | Changes the port (1024–65535) |
-| `tether set folder [path]` | Sets the current project's folder to the folder your terminal is in, or to `path` |
-| `tether set listen lan` | Lets other computers on your network connect (see below) |
-| `tether set listen local` | Goes back to this computer only (the default) |
-| `tether pair` | Shows the address and access key another computer needs |
-| `tether pair --reset` | Creates a new access key |
-| `tether project` | Lists projects (`*` marks the active one) |
-| `tether project add <name> [--folder path]` | Adds a project, using the current folder by default |
-| `tether project use <name>` | Switches to a project |
-| `tether project remove <name>` | Forgets a project (its files are kept) |
-| `tether backup` | Zips the current project's scripts |
-| `tether backup --list` | Lists backups |
-| `tether logs [-n lines] [-f]` | Shows the log; `-f` keeps following it |
-| `tether update` | Checks for a newer version |
-| `tether uninstall` | Removes the plugin, the command, and Tether's copy |
+| `tether install` | Install the plugin and the `tether` command |
+| `tether uninstall` | Remove the plugin, the command, and Tether's private copy |
+| `tether start` | Start the server in the background |
+| `tether run` | Run the server in the current terminal (`Ctrl+C` stops it) |
+| `tether stop` | Stop the server |
+| `tether status` | Show the server, plugin, and project status |
+| `tether doctor` | Check the installation and report problems |
+| `tether set` | Show the current settings |
+| `tether set folder [path]` | Use the current folder, or `path`, for the active project |
+| `tether set port <number>` | Change the port (1024 to 65535) |
+| `tether set listen lan\|local` | Accept connections from the network, or from this computer only |
+| `tether pair [--reset]` | Show the address and access key for another computer, or create a new key |
+| `tether project` | List projects; the active one is marked with `*` |
+| `tether project add <name> [--folder path]` | Add a project, using the current folder by default |
+| `tether project use <name>` | Switch to a project |
+| `tether project remove <name>` | Forget a project without touching its files |
+| `tether backup [--list]` | Create a zip backup of the active project, or list backups |
+| `tether logs [-n lines] [-f]` | Show the log; `-f` follows new output |
+| `tether update` | Check whether a newer version is available |
 
-Running `tether` with no command installs it the first time, and shows the
-status after that. `install`, `start`, and `run` also accept `--path`, `--port`,
+Running `tether` with no arguments installs it the first time and shows the
+status afterwards. `install`, `start`, and `run` also accept `--path`, `--port`,
 `--plugins-dir`, and `--debug`.
 
 ## Projects
 
-A project is a folder Tether can sync. One project is active at a time, and
-`tether set folder` changes the active project's folder.
+A project is a named folder. One project is active at a time, and the server
+synchronizes the active project's folder.
 
 ```sh
 cd ~/Games/Obby/scripts
-tether project add obby          # uses the current folder
-tether project use obby          # switches, and restarts Tether if it's running
-tether project                   # lists them
+tether project add obby
+tether project use obby
 ```
 
-Open the matching place in Studio before you switch. Otherwise Tether copies
-the scripts of the place that's open into the other project's folder.
+Switching projects restarts the server if it is running. Open the matching
+place in Studio before you switch; otherwise the plugin sends the scripts of
+the place that is open into the new project's folder.
 
-## Using Tether from another computer
+Backups are written to Tether's data folder as `<project>-<date>-<time>.zip`,
+and the newest ten are kept for each project.
 
-By default Tether only accepts connections from the computer it runs on. You
-can open it up so Studio on a different computer can connect, for example when
-your editor and Studio are on different machines.
+## Using Tether across machines
 
-**On the computer that holds your scripts:**
+By default the server accepts connections from the computer it runs on. To let
+Studio on another computer connect, enable network access on the machine that
+holds your scripts:
 
 ```sh
 tether set listen lan
 tether pair
 ```
 
-`tether pair` prints an address and an **access key**. macOS may ask whether
-Python can accept incoming connections. Choose **Allow**.
+`tether pair` prints an address and an access key. On the other computer,
+install the plugin, open the Tether window, enter the address under Settings,
+and paste the key into the Access key field that appears.
 
-**On the computer that runs Studio:** install the Tether plugin
-(`python3 -m tether install`), restart Studio, and open the Tether window. Enter
-the address from `tether pair`. An **Access key** field appears. Paste the key
-there, then press **Connect**.
+Every request must carry the access key, and requests without it are rejected.
+The connection is not encrypted, so anyone who can observe the network could
+read the key and your scripts. Use this only on networks you trust, or tunnel
+the connection through a VPN or SSH. Run `tether pair --reset` to replace a key
+that may have been exposed, and `tether set listen local` to turn network access
+off. See [SECURITY.md](SECURITY.md) for details.
 
-Tether accepts a request from another computer only if it carries the access
-key. That is how Tether tells your plugin apart from anything else on the
-network.
+## The Studio plugin
 
-**Know the risks.** The connection isn't encrypted, so on an untrusted network
-(public Wi-Fi, a shared building) someone could read the key as it travels and
-then read or change your scripts. Only use this on a network you trust, or send
-it through a VPN or SSH tunnel. If the key leaks, run `tether pair --reset`.
-`tether set listen local` turns the feature off.
+The Tether button on the Plugins tab opens the window. It can be resized freely
+and follows the Studio theme.
 
-## The Studio window
+- **Sync** shows the connection state as a colored ring (green when connected,
+  amber while connecting, red when something is wrong, gray when off) with a
+  single button to connect or disconnect.
+- **Activity** lists scripts sent and received, newest first. Sync all sends
+  every script in Studio again, and Clear empties the list.
+- **Settings** contains the server address, the access key (shown only for an
+  address other than this computer), the Connect prompt and Reconnect on
+  launch switches, and the active project.
 
-The **Tether** button on the Plugins tab opens and closes the window.
+When the plugin finds a running server and is not connected, it offers to
+connect with a card in the corner of the window. Studio does not allow plugins
+to draw over its main window, so the card appears inside the Tether window.
 
-- **Status** (top right): *Not connected*, *Ready* (Tether is running but you
-  haven't connected), *Connecting*, *Connected*, or *Can't connect*.
-- **Server address:** where the plugin looks for Tether. You rarely need to
-  change it. **Reset** puts back the default.
-- **Access key:** only shows when the address isn't your own computer. See
-  "Using Tether from another computer".
-- **Connect / Disconnect:** turns syncing on or off. Tether remembers your
-  choice and reconnects when Studio opens.
-- **Stats:** scripts tracked, changes sent, and changes received.
-- **Activity:** the latest 100 events, newest first. **Clear** empties the
-  list.
-- **Alerts:** turns the connect prompt on or off.
-- **Sync all:** sends every script in Studio to disk again.
+## Configuration and files
 
-When Tether is running and you haven't connected, a card slides up in the
-bottom-right corner of the Tether window asking whether to connect (opening the
-window if it was closed). Studio doesn't let plugins draw over its main window,
-so the card appears inside the Tether window. It asks again only after Tether
-has stopped and started again.
+Settings are managed with `tether set` and `tether project`.
 
-The window follows your Studio theme, light or dark.
-
-## Where things live
-
-| What | macOS | Windows | Linux |
+| | macOS | Windows | Linux |
 |---|---|---|---|
 | Settings | `~/Library/Application Support/Tether/config.json` | `%APPDATA%\Tether\config.json` | `~/.config/tether/config.json` |
-| Tether's copy, log, and backups | `~/Library/Application Support/Tether/` | `%LOCALAPPDATA%\Tether\` | `~/.local/share/tether/` |
-| The `tether` command | `~/.local/bin/tether` | `%LOCALAPPDATA%\Tether\bin\` | `~/.local/bin/tether` |
-
-Backups are zip files named after the project. Tether keeps the newest ten for
-each project.
+| Private copy, log, backups | `~/Library/Application Support/Tether/` | `%LOCALAPPDATA%\Tether\` | `~/.local/share/tether/` |
+| `tether` command | `~/.local/bin/tether` | `%LOCALAPPDATA%\Tether\bin\` | `~/.local/bin/tether` |
 
 ## Updating
 
-Download the new version, then from its folder run:
-
-```sh
-python3 -m tether install
-```
-
-This replaces Tether's copy and the plugin, and keeps your settings and
-projects. Restart Studio afterward. `tether update` tells you when a new
-version exists.
+Download the new version and run `python3 -m tether install` from its folder.
+This replaces Tether's private copy and the plugin while keeping your settings
+and projects. Restart Studio afterwards. `tether update` reports when a newer
+release exists.
 
 ## Troubleshooting
 
-**"No folder is set yet."**
-Go to your scripts folder and run `tether set folder`. Tether never picks a
-folder for you.
+### "No folder is set yet"
 
-**The window says "Not connected" or "Waiting for Tether to start."**
-Run `tether status`. If the server isn't running, run `tether start`. Still
-stuck? Run `tether doctor`. It lists what's missing and how to fix it.
+Change to your scripts folder and run `tether set folder`.
 
-**The Tether button isn't in Studio.**
-Restart Studio completely after installing. Plugins only load at launch. Run
-`tether doctor` to confirm the plugin is installed. If the plugin loads but
-shows a problem, check Studio's Output window.
+### The Tether button does not appear in Studio
 
-**The window says "Can't connect."**
-Either Studio blocked the plugin's HTTP requests, or the plugin and server
-don't share the same access key. For this computer, run `tether install`,
-restart Studio, and choose **Allow** if Studio asks about HTTP requests. For
-another computer, enter the key from `tether pair`.
+Studio loads plugins only at startup, so restart it after installing. Run
+`tether doctor` to confirm the plugin is installed, and check Studio's Output
+window for errors.
 
-**`tether: command not found`.**
-Open a new Terminal window, or run `source ~/.zshrc`. On Windows, run
-`python -m tether` from the folder you downloaded, or add the folder that
-`tether install` printed to your PATH.
+### The window shows "Not connected"
 
-**Scripts aren't syncing.**
-Make sure you're connected and the script lives in one of the synced services.
-Check the Activity list, or run `tether logs -f` while you edit.
+Run `tether status`. If the server is not running, start it with
+`tether start`. `tether doctor` reports anything that is missing.
 
-**macOS asks about the Documents folder.**
-Studio's Plugins folder is inside Documents. Choose **Allow** so Terminal can
-install the plugin.
+### The window shows "Can't connect"
 
-**I changed the port and Studio can't connect.**
-The plugin file is updated, but Studio only reads it at launch. Restart Studio.
-Tether also picks the next free port by itself if its port is busy.
+Either Studio blocked the plugin's HTTP requests or the plugin and server do
+not share an access key. On the same computer, run `tether install`, restart
+Studio, and choose Allow if prompted. For another computer, enter the key shown
+by `tether pair`.
 
-## Uninstall
+### `tether: command not found`
+
+Open a new terminal window, or run `source ~/.zshrc` (or your shell's
+equivalent). On Windows, add the folder printed by `tether install` to `PATH`,
+or run `python -m tether` from the folder you downloaded.
+
+### Scripts are not syncing
+
+Confirm that the window shows Connected and that the script is in one of the
+synchronized services. The Activity tab shows what was sent and received, and
+`tether logs -f` follows the server log while you work.
+
+### macOS asks for access to the Documents folder
+
+Studio's Plugins folder is inside Documents. Allow access so the installer can
+copy the plugin.
+
+### Studio cannot connect after a port change
+
+Studio reads the plugin only at startup. Restart Studio after running
+`tether set port`. The server also moves to the next free port on its own if
+its configured port is busy.
+
+## Uninstalling
 
 ```sh
 tether uninstall
 ```
 
-This stops Tether and removes the plugin, the `tether` command, Tether's copy of
-its code, the line it added to your shell file, and its settings. Your scripts
-and your backups are left alone.
+This stops the server and removes the plugin, the `tether` command, Tether's
+private copy, the line added to your shell configuration, and its settings.
+Your scripts and backups are not touched.
 
-## More
+## Security
 
-- [SECURITY.md](SECURITY.md): how Tether protects your computer
-- [CONTRIBUTING.md](CONTRIBUTING.md): help build Tether
+Tether is local-only by default and requires an access key on every request.
+See [SECURITY.md](SECURITY.md) for the full model and how to report a
+vulnerability.
 
-Tether is released under the MIT License (see `LICENSE`).
+## Contributing
+
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for the
+development setup, code layout, and guidelines.
+
+## License
+
+Tether is released under the MIT License. See `LICENSE`.
