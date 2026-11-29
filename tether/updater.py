@@ -11,7 +11,7 @@ from typing import Optional, Tuple
 from . import VERSION
 
 # Set this to your repository, for example "yourname/tether".
-REPO = "OWNER/tether"
+REPO = "mafelixos/tether"
 
 
 def configured() -> bool:
