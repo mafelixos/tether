@@ -13,9 +13,10 @@ local TETHER_PORT = 34872
 
 local DEBUG = false
 local DEFAULT_ADDRESS = "127.0.0.1:" .. TETHER_PORT
-local PAD = 14
-local GAP = 10
-local FIXED_HEIGHT = 308 -- header + connection card + stats + footer + gaps
+local PAD = 16
+local TOP_BAR = 48
+local TAB_BAR = 48
+local MASK = string.rep("•", 12)
 
 local ACCENT = Color3.fromRGB(99, 102, 241)
 local GREEN = Color3.fromRGB(34, 197, 94)
@@ -47,7 +48,12 @@ local function debugLog(message)
 	end
 end
 
--- Address handling ----------------------------------------------------------
+local function trim(text)
+	text = (text:gsub("^%s+", ""))
+	return (text:gsub("%s+$", ""))
+end
+
+-- Address and key handling --------------------------------------------------
 
 -- Accepts "host", "host:port", or a full "http://host:port/" and returns a
 -- clean "host:port", or nil when the text isn't a usable address.
@@ -55,8 +61,7 @@ local function normalizeAddress(text)
 	if type(text) ~= "string" then
 		return nil
 	end
-	text = (text:gsub("^%s+", ""))
-	text = (text:gsub("%s+$", ""))
+	text = trim(text)
 	text = (text:gsub("^https?://", ""))
 	text = (text:gsub("/+$", ""))
 	if text == "" then
@@ -75,9 +80,29 @@ local function normalizeAddress(text)
 	return text
 end
 
+local function isRemoteAddress(text)
+	local host = string.lower(string.match(text, "^(.-):%d+$") or text)
+	return host ~= "127.0.0.1" and host ~= "localhost"
+end
+
 local address = normalizeAddress(plugin:GetSetting("TetherAddress")) or DEFAULT_ADDRESS
 local baseUrl = "http://" .. address
 local notifyEnabled = plugin:GetSetting("TetherNotify") ~= false
+local autoConnect = plugin:GetSetting("TetherAutoConnect") ~= false
+
+local accessKey = plugin:GetSetting("TetherKey")
+if type(accessKey) ~= "string" then
+	accessKey = ""
+end
+
+-- The key to send. A key typed into Settings is only used for another
+-- computer; this computer always uses the key the installer wrote.
+local function currentToken()
+	if isRemoteAddress(address) and accessKey ~= "" then
+		return accessKey
+	end
+	return TETHER_TOKEN
+end
 
 -- State ---------------------------------------------------------------------
 
@@ -93,9 +118,8 @@ local needsResync = false
 local lastRetry = 0
 local lastHttpError = nil
 local pendingScheduled = false
-local lastSyncTime = 0
-local changesSent = 0
-local changesReceived = 0
+local activeTab = "sync"
+local serverInfo = { project = "", folder = "" }
 
 local connections = {}
 local guiConnections = {}
@@ -106,7 +130,7 @@ local pathToScript = {}
 local scriptToPath = {}
 local createdFromDisk = setmetatable({}, { __mode = "k" })
 
-local startSync, stopSync
+local startSync, stopSync, selectTab
 
 -- Script paths --------------------------------------------------------------
 
@@ -204,6 +228,8 @@ end
 local palette = {}
 local themed = {}
 local buttons = {}
+local switches = {}
+local tabButtons = {}
 local logRows = {}
 local logId = 0
 local ui = {}
@@ -217,8 +243,10 @@ local function computePalette()
 	local black = Color3.new(0, 0, 0)
 	palette = {
 		bg = bg,
+		bar = dark and bg:Lerp(black, 0.12) or bg:Lerp(black, 0.04),
 		card = dark and bg:Lerp(white, 0.05) or bg:Lerp(black, 0.03),
 		border = dark and bg:Lerp(white, 0.14) or bg:Lerp(black, 0.12),
+		track = dark and bg:Lerp(white, 0.22) or bg:Lerp(black, 0.22),
 		text = theme:GetColor(Enum.StudioStyleGuideColor.MainText),
 		sub = theme:GetColor(Enum.StudioStyleGuideColor.SubText),
 		dim = theme:GetColor(Enum.StudioStyleGuideColor.DimmedText),
@@ -292,10 +320,46 @@ local function makeCard(parent)
 	local item = Instance.new("Frame")
 	item.BorderSizePixel = 0
 	item.Parent = parent
-	corner(item, 8)
+	corner(item, 10)
 	stroke(item)
 	addTheme(item, "BackgroundColor3", "card")
 	return item
+end
+
+local function makeDivider(parent)
+	local item = Instance.new("Frame")
+	item.BorderSizePixel = 0
+	item.Size = UDim2.new(1, 0, 0, 1)
+	item.Parent = parent
+	addTheme(item, "BackgroundColor3", "border")
+	return item
+end
+
+-- A rounded text field with a border that lights up while typing.
+local function makeInput(parent, placeholder, text, height)
+	local frame = Instance.new("Frame")
+	frame.Size = UDim2.new(1, 0, 0, height or 36)
+	frame.BorderSizePixel = 0
+	frame.Parent = parent
+	corner(frame, 8)
+	addTheme(frame, "BackgroundColor3", "bg")
+	local frameStroke = stroke(frame)
+
+	local box = Instance.new("TextBox")
+	box.BackgroundTransparency = 1
+	box.BorderSizePixel = 0
+	box.Position = UDim2.fromOffset(10, 0)
+	box.Size = UDim2.new(1, -66, 1, 0)
+	box.Font = Enum.Font.BuilderSans
+	box.TextSize = 14
+	box.TextXAlignment = Enum.TextXAlignment.Left
+	box.ClearTextOnFocus = false
+	box.PlaceholderText = placeholder
+	box.Text = text
+	box.Parent = frame
+	addTheme(box, "TextColor3", "text")
+	addTheme(box, "PlaceholderColor3", "dim")
+	return frame, box, frameStroke
 end
 
 local function refreshButton(state, animate)
@@ -367,7 +431,7 @@ local function makeButton(parent, text, style, textSize)
 	button.TextSize = textSize or 14
 	button.Text = text
 	button.Parent = parent
-	corner(button, 6)
+	corner(button, 8)
 
 	local buttonStroke = Instance.new("UIStroke")
 	buttonStroke.Thickness = 1
@@ -406,6 +470,51 @@ local function makeButton(parent, text, style, textSize)
 	return button, state
 end
 
+local function refreshSwitch(item, animate)
+	local on = item.value
+	local trackColor = on and palette.accent or palette.track
+	local knobPosition = on and UDim2.new(1, -21, 0.5, 0) or UDim2.new(0, 3, 0.5, 0)
+	if animate then
+		local info = TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+		TweenService:Create(item.track, info, { BackgroundColor3 = trackColor }):Play()
+		TweenService:Create(item.knob, info, { Position = knobPosition }):Play()
+	else
+		item.track.BackgroundColor3 = trackColor
+		item.knob.Position = knobPosition
+	end
+end
+
+-- A toggle. Set item.onChange to react to clicks.
+local function makeSwitch(parent, initial)
+	local track = Instance.new("TextButton")
+	track.Text = ""
+	track.AutoButtonColor = false
+	track.BorderSizePixel = 0
+	track.Size = UDim2.fromOffset(40, 24)
+	track.Parent = parent
+	corner(track, 12)
+
+	local knob = Instance.new("Frame")
+	knob.AnchorPoint = Vector2.new(0, 0.5)
+	knob.Size = UDim2.fromOffset(18, 18)
+	knob.BorderSizePixel = 0
+	knob.BackgroundColor3 = Color3.new(1, 1, 1)
+	knob.Parent = track
+	corner(knob, 9)
+
+	local item = { track = track, knob = knob, value = initial, onChange = nil }
+	table.insert(switches, item)
+	connectGui(track.MouseButton1Click, function()
+		item.value = not item.value
+		refreshSwitch(item, true)
+		if item.onChange then
+			item.onChange(item.value)
+		end
+	end)
+	refreshSwitch(item, false)
+	return item
+end
+
 -- Window --------------------------------------------------------------------
 
 computePalette()
@@ -416,8 +525,8 @@ local widgetInfo = DockWidgetPluginGuiInfo.new(
 	false,
 	340,
 	520,
-	300,
-	480
+	240,
+	260
 )
 local widget = plugin:CreateDockWidgetPluginGui("Tether", widgetInfo)
 widget.Title = "Tether"
@@ -432,245 +541,448 @@ local function buildUi()
 	addTheme(root, "BackgroundColor3", "bg")
 	ui.root = root
 
-	local content = Instance.new("Frame")
-	content.Name = "Content"
-	content.BackgroundTransparency = 1
-	content.Position = UDim2.fromOffset(PAD, PAD)
-	content.Size = UDim2.new(1, -PAD * 2, 1, -PAD * 2)
-	content.Parent = root
-	listLayout(content, Enum.FillDirection.Vertical, GAP)
-
-	-- Header: title, version, status pill
+	-- Top bar: name, project, version
 	do
-		local header = Instance.new("Frame")
-		header.Name = "Header"
-		header.BackgroundTransparency = 1
-		header.Size = UDim2.new(1, 0, 0, 40)
-		header.LayoutOrder = 1
-		header.Parent = content
+		local topBar = Instance.new("Frame")
+		topBar.Name = "TopBar"
+		topBar.BackgroundTransparency = 1
+		topBar.Size = UDim2.new(1, 0, 0, TOP_BAR)
+		topBar.Parent = root
 
-		local titleGroup = Instance.new("Frame")
-		titleGroup.BackgroundTransparency = 1
-		titleGroup.AnchorPoint = Vector2.new(0, 0.5)
-		titleGroup.Position = UDim2.new(0, 0, 0.5, 0)
-		titleGroup.Size = UDim2.fromOffset(0, 28)
-		titleGroup.AutomaticSize = Enum.AutomaticSize.X
-		titleGroup.Parent = header
-		local titleLayout = listLayout(titleGroup, Enum.FillDirection.Horizontal, 8)
-		titleLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+		local left = Instance.new("Frame")
+		left.BackgroundTransparency = 1
+		left.AnchorPoint = Vector2.new(0, 0.5)
+		left.Position = UDim2.new(0, PAD, 0.5, 2)
+		left.Size = UDim2.fromOffset(0, 28)
+		left.AutomaticSize = Enum.AutomaticSize.X
+		left.Parent = topBar
+		local leftLayout = listLayout(left, Enum.FillDirection.Horizontal, 8)
+		leftLayout.VerticalAlignment = Enum.VerticalAlignment.Center
 
-		local title = makeLabel(titleGroup, "Tether", 22, Enum.Font.BuilderSansBold, "text")
+		local title = makeLabel(left, "Tether", 18, Enum.Font.BuilderSansBold, "text")
 		title.AutomaticSize = Enum.AutomaticSize.XY
 		title.LayoutOrder = 1
-		local version = makeLabel(titleGroup, "v" .. TETHER_VERSION, 12, nil, "dim")
-		version.AutomaticSize = Enum.AutomaticSize.XY
-		version.LayoutOrder = 2
 
-		local pill = Instance.new("Frame")
-		pill.Name = "StatusPill"
-		pill.AnchorPoint = Vector2.new(1, 0.5)
-		pill.Position = UDim2.new(1, 0, 0.5, 0)
-		pill.Size = UDim2.fromOffset(0, 24)
-		pill.AutomaticSize = Enum.AutomaticSize.X
+		local pill = Instance.new("TextButton")
+		pill.AutoButtonColor = false
 		pill.BorderSizePixel = 0
-		pill.BackgroundTransparency = 0.86
-		pill.Parent = header
-		corner(pill, 12)
+		pill.Size = UDim2.fromOffset(0, 26)
+		pill.AutomaticSize = Enum.AutomaticSize.X
+		pill.Font = Enum.Font.BuilderSansMedium
+		pill.TextSize = 12
+		pill.Text = ""
+		pill.TextTruncate = Enum.TextTruncate.AtEnd
+		pill.Visible = false
+		pill.LayoutOrder = 2
+		pill.Parent = left
+		corner(pill, 13)
+		stroke(pill)
 		padding(pill, 0, 10, 0, 10)
-		local pillLayout = listLayout(pill, Enum.FillDirection.Horizontal, 6)
-		pillLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+		addTheme(pill, "BackgroundColor3", "card")
+		addTheme(pill, "TextColor3", "sub")
+		local pillLimit = Instance.new("UISizeConstraint")
+		pillLimit.MaxSize = Vector2.new(150, 26)
+		pillLimit.Parent = pill
 
-		local pillDot = Instance.new("Frame")
-		pillDot.Size = UDim2.fromOffset(8, 8)
-		pillDot.BorderSizePixel = 0
-		pillDot.LayoutOrder = 1
-		pillDot.Parent = pill
-		corner(pillDot, 4)
+		local version = makeLabel(topBar, "v" .. TETHER_VERSION, 11, nil, "dim")
+		version.AnchorPoint = Vector2.new(1, 0.5)
+		version.Position = UDim2.new(1, -PAD, 0.5, 2)
+		version.Size = UDim2.fromOffset(0, 0)
+		version.AutomaticSize = Enum.AutomaticSize.XY
+		version.TextXAlignment = Enum.TextXAlignment.Right
 
-		local pillLabel = makeLabel(pill, "", 13, Enum.Font.BuilderSansMedium, "text")
-		pillLabel.AutomaticSize = Enum.AutomaticSize.XY
-		pillLabel.LayoutOrder = 2
-
-		ui.pill = pill
-		ui.pillDot = pillDot
-		ui.pillLabel = pillLabel
+		ui.projectPill = pill
+		ui.version = version
 	end
 
-	-- Connection card: address, connect button, hint
+	-- Tab bar
 	do
-		local card = makeCard(content)
-		card.Name = "Connection"
-		card.Size = UDim2.new(1, 0, 0, 136)
-		card.LayoutOrder = 2
-		padding(card, 12, 12, 12, 12)
+		local tabBar = Instance.new("Frame")
+		tabBar.Name = "TabBar"
+		tabBar.AnchorPoint = Vector2.new(0, 1)
+		tabBar.Position = UDim2.fromScale(0, 1)
+		tabBar.Size = UDim2.new(1, 0, 0, TAB_BAR)
+		tabBar.BorderSizePixel = 0
+		tabBar.Parent = root
+		addTheme(tabBar, "BackgroundColor3", "bar")
+		makeDivider(tabBar)
 
-		local serverLabel = makeLabel(card, "Server address", 12, Enum.Font.BuilderSansMedium, "dim")
-		serverLabel.Size = UDim2.new(1, 0, 0, 14)
+		local specs = {
+			{ "sync", "Sync" },
+			{ "activity", "Activity" },
+			{ "settings", "Settings" },
+		}
+		for index, spec in ipairs(specs) do
+			local button = Instance.new("TextButton")
+			button.BackgroundTransparency = 1
+			button.BorderSizePixel = 0
+			button.AutoButtonColor = false
+			button.Size = UDim2.new(1 / 3, 0, 1, 0)
+			button.Position = UDim2.new((index - 1) / 3, 0, 0, 0)
+			button.Font = Enum.Font.BuilderSansMedium
+			button.TextSize = 13
+			button.Text = spec[2]
+			button.Parent = tabBar
 
-		local inputFrame = Instance.new("Frame")
-		inputFrame.Position = UDim2.fromOffset(0, 20)
-		inputFrame.Size = UDim2.new(1, 0, 0, 30)
-		inputFrame.BorderSizePixel = 0
-		inputFrame.Parent = card
-		corner(inputFrame, 6)
-		addTheme(inputFrame, "BackgroundColor3", "bg")
-		local inputStroke = stroke(inputFrame)
+			local line = Instance.new("Frame")
+			line.BorderSizePixel = 0
+			line.Size = UDim2.new(1, 0, 0, 2)
+			line.Visible = false
+			line.Parent = button
+			addTheme(line, "BackgroundColor3", "accent")
 
-		local addressBox = Instance.new("TextBox")
-		addressBox.BackgroundTransparency = 1
-		addressBox.BorderSizePixel = 0
-		addressBox.Position = UDim2.fromOffset(10, 0)
-		addressBox.Size = UDim2.new(1, -66, 1, 0)
-		addressBox.Font = Enum.Font.BuilderSans
-		addressBox.TextSize = 14
-		addressBox.TextXAlignment = Enum.TextXAlignment.Left
-		addressBox.ClearTextOnFocus = false
-		addressBox.PlaceholderText = DEFAULT_ADDRESS
-		addressBox.Text = address
-		addressBox.Parent = inputFrame
-		addTheme(addressBox, "TextColor3", "text")
-		addTheme(addressBox, "PlaceholderColor3", "dim")
+			tabButtons[spec[1]] = { button = button, line = line }
+			connectGui(button.MouseButton1Click, function()
+				selectTab(spec[1])
+			end)
+		end
+	end
 
-		local resetButton, resetState = makeButton(inputFrame, "Reset", "ghost", 12)
-		resetButton.AnchorPoint = Vector2.new(1, 0.5)
-		resetButton.Position = UDim2.new(1, -4, 0.5, 0)
-		resetButton.Size = UDim2.fromOffset(48, 22)
-		resetButton.Visible = address ~= DEFAULT_ADDRESS
+	-- Pages
+	local pagesHolder = Instance.new("Frame")
+	pagesHolder.Name = "Pages"
+	pagesHolder.BackgroundTransparency = 1
+	pagesHolder.Position = UDim2.fromOffset(0, TOP_BAR)
+	pagesHolder.Size = UDim2.new(1, 0, 1, -(TOP_BAR + TAB_BAR))
+	pagesHolder.ClipsDescendants = true
+	pagesHolder.Parent = root
+	ui.pagesHolder = pagesHolder
+	ui.pages = {}
 
-		local connectButton, connectState = makeButton(card, "Connect", "primary", 14)
-		connectButton.Position = UDim2.fromOffset(0, 58)
-		connectButton.Size = UDim2.new(1, 0, 0, 32)
+	local function newPage(name)
+		local page = Instance.new("Frame")
+		page.Name = name
+		page.BackgroundTransparency = 1
+		page.Size = UDim2.fromScale(1, 1)
+		page.Visible = false
+		page.Parent = pagesHolder
+		ui.pages[name] = page
+		return page
+	end
 
-		local hint = makeLabel(card, "", 12, nil, "sub")
-		hint.Position = UDim2.fromOffset(0, 98)
-		hint.Size = UDim2.new(1, 0, 0, 14)
+	-- Sync page: status ring, status words, connect button
+	do
+		local page = newPage("sync")
 
-		ui.inputStroke = inputStroke
-		ui.addressBox = addressBox
-		ui.resetButton = resetButton
-		ui.resetState = resetState
+		local column = Instance.new("Frame")
+		column.Name = "Column"
+		column.BackgroundTransparency = 1
+		column.AnchorPoint = Vector2.new(0.5, 0.5)
+		column.Position = UDim2.fromScale(0.5, 0.5)
+		column.Size = UDim2.new(1, -PAD * 2, 0, 0)
+		column.AutomaticSize = Enum.AutomaticSize.Y
+		column.Parent = page
+		local limit = Instance.new("UISizeConstraint")
+		limit.MaxSize = Vector2.new(380, math.huge)
+		limit.Parent = column
+		local columnLayout = listLayout(column, Enum.FillDirection.Vertical, 6)
+		columnLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+
+		local ringHolder = Instance.new("Frame")
+		ringHolder.Name = "RingHolder"
+		ringHolder.BackgroundTransparency = 1
+		ringHolder.Size = UDim2.fromOffset(120, 120)
+		ringHolder.LayoutOrder = 1
+		ringHolder.Parent = column
+
+		local function circle(size, transparency)
+			local item = Instance.new("Frame")
+			item.AnchorPoint = Vector2.new(0.5, 0.5)
+			item.Position = UDim2.fromScale(0.5, 0.5)
+			item.Size = UDim2.fromOffset(size, size)
+			item.BorderSizePixel = 0
+			item.BackgroundTransparency = transparency
+			item.Parent = ringHolder
+			corner(item, 999)
+			return item
+		end
+		local glowOuter = circle(100, 0.95)
+		local glowInner = circle(90, 0.9)
+		local ring = circle(80, 1)
+		local ringStroke = Instance.new("UIStroke")
+		ringStroke.Thickness = 3
+		ringStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+		ringStroke.Parent = ring
+
+		local iconHolder = Instance.new("Frame")
+		iconHolder.BackgroundTransparency = 1
+		iconHolder.AnchorPoint = Vector2.new(0.5, 0.5)
+		iconHolder.Position = UDim2.fromScale(0.5, 0.5)
+		iconHolder.Size = UDim2.fromOffset(34, 34)
+		iconHolder.Parent = ring
+
+		-- The status icon is drawn from simple shapes so it needs no images.
+		local parts = {}
+		local function shape(name, size, position, rotation)
+			local piece = Instance.new("Frame")
+			piece.AnchorPoint = Vector2.new(0.5, 0.5)
+			piece.Size = size
+			piece.Position = position
+			piece.Rotation = rotation or 0
+			piece.BorderSizePixel = 0
+			piece.Visible = false
+			piece.Parent = iconHolder
+			corner(piece, 999)
+			parts[name] = piece
+		end
+		shape("checkShort", UDim2.fromScale(0.16, 0.36), UDim2.fromScale(0.30, 0.62), -45)
+		shape("checkLong", UDim2.fromScale(0.16, 0.70), UDim2.fromScale(0.60, 0.50), 45)
+		shape("dot1", UDim2.fromScale(0.17, 0.17), UDim2.fromScale(0.20, 0.50))
+		shape("dot2", UDim2.fromScale(0.17, 0.17), UDim2.fromScale(0.50, 0.50))
+		shape("dot3", UDim2.fromScale(0.17, 0.17), UDim2.fromScale(0.80, 0.50))
+		shape("barA", UDim2.fromScale(0.17, 0.60), UDim2.fromScale(0.33, 0.50))
+		shape("barB", UDim2.fromScale(0.17, 0.60), UDim2.fromScale(0.67, 0.50))
+		shape("dotBig", UDim2.fromScale(0.34, 0.34), UDim2.fromScale(0.50, 0.50))
+
+		local bang = Instance.new("TextLabel")
+		bang.BackgroundTransparency = 1
+		bang.Size = UDim2.fromScale(1, 1)
+		bang.Font = Enum.Font.BuilderSansBold
+		bang.Text = "!"
+		bang.TextScaled = true
+		bang.Visible = false
+		bang.Parent = iconHolder
+		parts.bang = bang
+
+		local statusLabel = makeLabel(column, "", 24, Enum.Font.BuilderSansBold, "text")
+		statusLabel.Size = UDim2.new(1, 0, 0, 32)
+		statusLabel.TextXAlignment = Enum.TextXAlignment.Center
+		statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
+		statusLabel.LayoutOrder = 2
+
+		local detailLabel = makeLabel(column, "", 13, nil, "sub")
+		detailLabel.Size = UDim2.new(1, 0, 0, 0)
+		detailLabel.AutomaticSize = Enum.AutomaticSize.Y
+		detailLabel.TextXAlignment = Enum.TextXAlignment.Center
+		detailLabel.TextYAlignment = Enum.TextYAlignment.Top
+		detailLabel.TextWrapped = true
+		detailLabel.LayoutOrder = 3
+
+		local buttonHolder = Instance.new("Frame")
+		buttonHolder.BackgroundTransparency = 1
+		buttonHolder.Size = UDim2.new(1, 0, 0, 68)
+		buttonHolder.LayoutOrder = 4
+		buttonHolder.Parent = column
+
+		local connectButton, connectState = makeButton(buttonHolder, "Connect", "primary", 14)
+		connectButton.Position = UDim2.fromOffset(0, 24)
+		connectButton.Size = UDim2.new(1, 0, 0, 44)
+
+		ui.ringHolder = ringHolder
+		ui.ring = ring
+		ui.ringStroke = ringStroke
+		ui.glowInner = glowInner
+		ui.glowOuter = glowOuter
+		ui.iconHolder = iconHolder
+		ui.glyphParts = parts
+		ui.statusLabel = statusLabel
+		ui.detailLabel = detailLabel
 		ui.connectButton = connectButton
 		ui.connectState = connectState
-		ui.hint = hint
 	end
 
-	-- Stats: scripts, sent, received
+	-- Activity page: the live feed
 	do
-		local row = Instance.new("Frame")
-		row.Name = "Stats"
-		row.BackgroundTransparency = 1
-		row.Size = UDim2.new(1, 0, 0, 64)
-		row.LayoutOrder = 3
-		row.Parent = content
-		listLayout(row, Enum.FillDirection.Horizontal, 8)
-
-		local function makeStat(order, caption)
-			local card = makeCard(row)
-			card.Size = UDim2.new(1 / 3, -6, 1, 0)
-			card.LayoutOrder = order
-			padding(card, 10, 10, 10, 10)
-
-			local value = makeLabel(card, "0", 20, Enum.Font.BuilderSansBold, "text")
-			value.Size = UDim2.new(1, 0, 0, 26)
-
-			local captionLabel = makeLabel(card, caption, 12, nil, "dim")
-			captionLabel.Position = UDim2.fromOffset(0, 28)
-			captionLabel.Size = UDim2.new(1, 0, 0, 14)
-			return value
-		end
-
-		ui.scriptsValue = makeStat(1, "Scripts")
-		ui.sentValue = makeStat(2, "Sent")
-		ui.receivedValue = makeStat(3, "Received")
-	end
-
-	-- Activity: header, list, empty state
-	do
-		local card = makeCard(content)
-		card.Name = "Activity"
-		card.Size = UDim2.new(1, 0, 0, 150)
-		card.LayoutOrder = 4
-		ui.activityCard = card
+		local page = newPage("activity")
 
 		local headerRow = Instance.new("Frame")
 		headerRow.BackgroundTransparency = 1
-		headerRow.Position = UDim2.fromOffset(12, 8)
-		headerRow.Size = UDim2.new(1, -24, 0, 24)
-		headerRow.Parent = card
+		headerRow.Position = UDim2.fromOffset(PAD, 4)
+		headerRow.Size = UDim2.new(1, -PAD * 2, 0, 36)
+		headerRow.Parent = page
 
-		local activityTitle = makeLabel(headerRow, "Activity", 14, Enum.Font.BuilderSansBold, "text")
-		activityTitle.Size = UDim2.new(0.5, 0, 1, 0)
+		local title = makeLabel(headerRow, "Activity", 16, Enum.Font.BuilderSansBold, "text")
+		title.Size = UDim2.new(0.4, 0, 1, 0)
 
 		local actions = Instance.new("Frame")
 		actions.BackgroundTransparency = 1
-		actions.AnchorPoint = Vector2.new(1, 0)
-		actions.Position = UDim2.new(1, 0, 0, 0)
-		actions.Size = UDim2.new(0, 0, 1, 0)
+		actions.AnchorPoint = Vector2.new(1, 0.5)
+		actions.Position = UDim2.new(1, 0, 0.5, 0)
+		actions.Size = UDim2.fromOffset(0, 32)
 		actions.AutomaticSize = Enum.AutomaticSize.X
 		actions.Parent = headerRow
 		local actionsLayout = listLayout(actions, Enum.FillDirection.Horizontal, 4)
 		actionsLayout.VerticalAlignment = Enum.VerticalAlignment.Center
 
-		local notifyButton, notifyState = makeButton(
-			actions,
-			notifyEnabled and "Alerts on" or "Alerts off",
-			"ghost",
-			12
-		)
-		notifyButton.Size = UDim2.fromOffset(70, 22)
-		notifyButton.LayoutOrder = 1
+		local syncAllButton, syncAllState = makeButton(actions, "Sync all", "ghost", 13)
+		syncAllButton.Size = UDim2.fromOffset(72, 32)
+		syncAllButton.LayoutOrder = 1
 
-		local clearButton = makeButton(actions, "Clear", "ghost", 12)
-		clearButton.Size = UDim2.fromOffset(46, 22)
+		local clearButton = makeButton(actions, "Clear", "ghost", 13)
+		clearButton.Size = UDim2.fromOffset(52, 32)
 		clearButton.LayoutOrder = 2
 
 		local scroll = Instance.new("ScrollingFrame")
 		scroll.Name = "List"
 		scroll.BackgroundTransparency = 1
 		scroll.BorderSizePixel = 0
-		scroll.Position = UDim2.fromOffset(0, 34)
-		scroll.Size = UDim2.new(1, 0, 1, -34)
+		scroll.Position = UDim2.fromOffset(0, 44)
+		scroll.Size = UDim2.new(1, 0, 1, -44)
 		scroll.ScrollBarThickness = 4
 		scroll.CanvasSize = UDim2.new()
 		scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
 		scroll.ScrollingDirection = Enum.ScrollingDirection.Y
-		scroll.Parent = card
+		scroll.Parent = page
 		addTheme(scroll, "ScrollBarImageColor3", "dim")
-		padding(scroll, 0, 12, 8, 12)
-		listLayout(scroll, Enum.FillDirection.Vertical, 2)
+		padding(scroll, 0, PAD, 8, PAD)
+		listLayout(scroll, Enum.FillDirection.Vertical, 0)
 
-		local empty = makeLabel(card, "Nothing yet. Changes will show up here.", 13, nil, "dim")
-		empty.Position = UDim2.fromOffset(0, 34)
-		empty.Size = UDim2.new(1, 0, 1, -34)
+		local empty = makeLabel(page, "Nothing yet. Changes will show up here.", 13, nil, "dim")
+		empty.Position = UDim2.fromOffset(0, 44)
+		empty.Size = UDim2.new(1, 0, 1, -44)
 		empty.TextXAlignment = Enum.TextXAlignment.Center
 		empty.TextWrapped = true
 
-		ui.notifyButton = notifyButton
+		ui.syncAllButton = syncAllButton
+		ui.syncAllState = syncAllState
 		ui.clearButton = clearButton
 		ui.logScroll = scroll
 		ui.emptyLabel = empty
 	end
 
-	-- Footer: last sync and "Sync all"
+	-- Settings page: address, key, toggles, project
 	do
-		local footer = Instance.new("Frame")
-		footer.Name = "Footer"
-		footer.BackgroundTransparency = 1
-		footer.Size = UDim2.new(1, 0, 0, 28)
-		footer.LayoutOrder = 5
-		footer.Parent = content
+		local page = newPage("settings")
 
-		local lastSync = makeLabel(footer, "", 12, nil, "dim")
-		lastSync.Size = UDim2.new(1, -100, 1, 0)
+		local scroll = Instance.new("ScrollingFrame")
+		scroll.Name = "Scroll"
+		scroll.BackgroundTransparency = 1
+		scroll.BorderSizePixel = 0
+		scroll.Size = UDim2.fromScale(1, 1)
+		scroll.ScrollBarThickness = 4
+		scroll.CanvasSize = UDim2.new()
+		scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+		scroll.ScrollingDirection = Enum.ScrollingDirection.Y
+		scroll.Parent = page
+		addTheme(scroll, "ScrollBarImageColor3", "dim")
 
-		local syncAllButton, syncAllState = makeButton(footer, "Sync all", "secondary", 13)
-		syncAllButton.AnchorPoint = Vector2.new(1, 0.5)
-		syncAllButton.Position = UDim2.new(1, 0, 0.5, 0)
-		syncAllButton.Size = UDim2.fromOffset(92, 28)
+		local column = Instance.new("Frame")
+		column.BackgroundTransparency = 1
+		column.AnchorPoint = Vector2.new(0.5, 0)
+		column.Position = UDim2.new(0.5, 0, 0, 0)
+		column.Size = UDim2.new(1, -PAD * 2, 0, 0)
+		column.AutomaticSize = Enum.AutomaticSize.Y
+		column.Parent = scroll
+		local limit = Instance.new("UISizeConstraint")
+		limit.MaxSize = Vector2.new(520, math.huge)
+		limit.Parent = column
+		padding(column, 8, 0, 20, 0)
+		listLayout(column, Enum.FillDirection.Vertical, 14)
 
-		ui.lastSync = lastSync
-		ui.syncAllButton = syncAllButton
-		ui.syncAllState = syncAllState
+		-- Server address
+		local addressBlock = Instance.new("Frame")
+		addressBlock.BackgroundTransparency = 1
+		addressBlock.Size = UDim2.new(1, 0, 0, 56)
+		addressBlock.LayoutOrder = 1
+		addressBlock.Parent = column
+
+		local addressTitle = makeLabel(addressBlock, "Server address", 12, Enum.Font.BuilderSansMedium, "dim")
+		addressTitle.Size = UDim2.new(1, 0, 0, 14)
+
+		local addressFrame, addressBox, addressStroke = makeInput(addressBlock, DEFAULT_ADDRESS, address, 36)
+		addressFrame.Position = UDim2.fromOffset(0, 20)
+
+		local resetButton = makeButton(addressFrame, "Reset", "ghost", 12)
+		resetButton.AnchorPoint = Vector2.new(1, 0.5)
+		resetButton.Position = UDim2.new(1, -4, 0.5, 0)
+		resetButton.Size = UDim2.fromOffset(48, 28)
+		resetButton.Visible = address ~= DEFAULT_ADDRESS
+
+		-- Access key (only shown for an address that isn't this computer)
+		local keyBlock = Instance.new("Frame")
+		keyBlock.BackgroundTransparency = 1
+		keyBlock.Size = UDim2.new(1, 0, 0, 82)
+		keyBlock.LayoutOrder = 2
+		keyBlock.Visible = false
+		keyBlock.Parent = column
+
+		local keyTitle = makeLabel(keyBlock, "Access key", 12, Enum.Font.BuilderSansMedium, "dim")
+		keyTitle.Size = UDim2.new(1, 0, 0, 14)
+
+		local keyFrame, keyBox, keyStroke = makeInput(keyBlock, "Key from the other computer", "", 36)
+		keyFrame.Position = UDim2.fromOffset(0, 20)
+		keyBox.Size = UDim2.new(1, -20, 1, 0)
+
+		local keyHint = makeLabel(keyBlock, "Needed only for another computer.", 12, nil, "dim")
+		keyHint.Position = UDim2.fromOffset(0, 62)
+		keyHint.Size = UDim2.new(1, 0, 0, 16)
+
+		-- Toggles
+		local divider = makeDivider(column)
+		divider.LayoutOrder = 3
+
+		local function switchRow(order, titleText, subtitle, initial)
+			local row = Instance.new("Frame")
+			row.BackgroundTransparency = 1
+			row.Size = UDim2.new(1, 0, 0, 52)
+			row.LayoutOrder = order
+			row.Parent = column
+
+			local rowTitle = makeLabel(row, titleText, 14, Enum.Font.BuilderSansMedium, "text")
+			rowTitle.Position = UDim2.fromOffset(0, 6)
+			rowTitle.Size = UDim2.new(1, -56, 0, 20)
+
+			local rowSub = makeLabel(row, subtitle, 12, nil, "dim")
+			rowSub.Position = UDim2.fromOffset(0, 26)
+			rowSub.Size = UDim2.new(1, -56, 0, 16)
+			rowSub.TextTruncate = Enum.TextTruncate.AtEnd
+
+			local switch = makeSwitch(row, initial)
+			switch.track.AnchorPoint = Vector2.new(1, 0.5)
+			switch.track.Position = UDim2.new(1, 0, 0.5, 0)
+			return switch
+		end
+
+		ui.notifySwitch = switchRow(4, "Connect prompt", "Ask when Tether is found", notifyEnabled)
+		ui.autoSwitch = switchRow(5, "Reconnect on launch", "Start syncing when Studio opens", autoConnect)
+
+		-- Project (read only; it comes from the Tether server)
+		local projectBlock = Instance.new("Frame")
+		projectBlock.BackgroundTransparency = 1
+		projectBlock.Size = UDim2.new(1, 0, 0, 0)
+		projectBlock.AutomaticSize = Enum.AutomaticSize.Y
+		projectBlock.LayoutOrder = 6
+		projectBlock.Visible = false
+		projectBlock.Parent = column
+		listLayout(projectBlock, Enum.FillDirection.Vertical, 8)
+
+		local card = makeCard(projectBlock)
+		card.Size = UDim2.new(1, 0, 0, 0)
+		card.AutomaticSize = Enum.AutomaticSize.Y
+		card.LayoutOrder = 1
+		padding(card, 12, 12, 12, 12)
+		listLayout(card, Enum.FillDirection.Vertical, 2)
+
+		local projectCaption = makeLabel(card, "Project", 12, nil, "dim")
+		projectCaption.Size = UDim2.new(1, 0, 0, 16)
+		projectCaption.LayoutOrder = 1
+
+		local projectName = makeLabel(card, "", 14, Enum.Font.BuilderSansBold, "text")
+		projectName.Size = UDim2.new(1, 0, 0, 20)
+		projectName.TextTruncate = Enum.TextTruncate.AtEnd
+		projectName.LayoutOrder = 2
+
+		local projectFolder = makeLabel(card, "", 12, nil, "sub")
+		projectFolder.Size = UDim2.new(1, 0, 0, 16)
+		projectFolder.TextTruncate = Enum.TextTruncate.AtEnd
+		projectFolder.LayoutOrder = 3
+
+		local projectNote = makeLabel(projectBlock, "Change the project from the terminal.", 12, nil, "dim")
+		projectNote.Size = UDim2.new(1, 0, 0, 0)
+		projectNote.AutomaticSize = Enum.AutomaticSize.Y
+		projectNote.TextWrapped = true
+		projectNote.TextYAlignment = Enum.TextYAlignment.Top
+		projectNote.LayoutOrder = 2
+
+		ui.addressBox = addressBox
+		ui.addressStroke = addressStroke
+		ui.resetButton = resetButton
+		ui.keyBlock = keyBlock
+		ui.keyBox = keyBox
+		ui.keyStroke = keyStroke
+		ui.projectBlock = projectBlock
+		ui.projectName = projectName
+		ui.projectFolder = projectFolder
 	end
 
 	-- Toast: bottom-right prompt shown when a server is found
@@ -678,19 +990,22 @@ local function buildUi()
 		local toast = Instance.new("CanvasGroup")
 		toast.Name = "Toast"
 		toast.AnchorPoint = Vector2.new(1, 1)
-		toast.Position = UDim2.new(1, -PAD, 1, -PAD)
-		toast.Size = UDim2.fromOffset(272, 0)
+		toast.Position = UDim2.new(1, -PAD, 1, -(TAB_BAR + PAD))
+		toast.Size = UDim2.new(1, -PAD * 2, 0, 0)
 		toast.AutomaticSize = Enum.AutomaticSize.Y
 		toast.BorderSizePixel = 0
 		toast.GroupTransparency = 1
 		toast.Visible = false
 		toast.ZIndex = 10
 		toast.Parent = root
-		corner(toast, 10)
+		corner(toast, 12)
 		stroke(toast)
 		addTheme(toast, "BackgroundColor3", "card")
 		padding(toast, 14, 14, 14, 14)
 		listLayout(toast, Enum.FillDirection.Vertical, 10)
+		local toastLimit = Instance.new("UISizeConstraint")
+		toastLimit.MaxSize = Vector2.new(300, math.huge)
+		toastLimit.Parent = toast
 
 		local titleRow = Instance.new("Frame")
 		titleRow.BackgroundTransparency = 1
@@ -721,7 +1036,7 @@ local function buildUi()
 
 		local buttonRow = Instance.new("Frame")
 		buttonRow.BackgroundTransparency = 1
-		buttonRow.Size = UDim2.new(1, 0, 0, 32)
+		buttonRow.Size = UDim2.new(1, 0, 0, 36)
 		buttonRow.LayoutOrder = 3
 		buttonRow.Parent = toast
 		listLayout(buttonRow, Enum.FillDirection.Horizontal, 8)
@@ -740,18 +1055,79 @@ local function buildUi()
 		ui.toastDismiss = dismissButton
 	end
 
-	-- Let the activity card use whatever height is left over.
+	-- Resizing: the ring uses whatever room is left, and small windows drop
+	-- the less important pieces instead of clipping.
 	local function relayout()
-		local available = content.AbsoluteSize.Y - FIXED_HEIGHT
-		ui.activityCard.Size = UDim2.new(1, 0, 0, math.max(120, available))
+		local size = pagesHolder.AbsoluteSize
+		local width = math.max(0, size.X - PAD * 2)
+		local height = size.Y
+
+		ui.version.Visible = size.X >= 300
+
+		local showDetail = height >= 230
+		ui.detailLabel.Visible = showDetail
+		ui.statusLabel.TextSize = width >= 240 and 24 or 20
+
+		local detailHeight = 0
+		if showDetail then
+			detailHeight = width < 240 and 54 or 40
+		end
+		local reserved = 32 + 6 + 68 + 6 + detailHeight + 12
+		local holder = math.min(width * 0.8, height - reserved, 230)
+		local ring = holder / 1.36
+
+		if ring < 48 then
+			ui.ringHolder.Visible = false
+		else
+			ui.ringHolder.Visible = true
+			local function square(item, value)
+				local rounded = math.floor(value)
+				item.Size = UDim2.fromOffset(rounded, rounded)
+			end
+			square(ui.ringHolder, ring * 1.36)
+			square(ui.glowOuter, ring * 1.34)
+			square(ui.glowInner, ring * 1.16)
+			square(ui.ring, ring)
+			square(ui.iconHolder, ring * 0.42)
+		end
 	end
+	ui.relayout = relayout
 	relayout()
-	connectGui(content:GetPropertyChangedSignal("AbsoluteSize"), relayout)
+	connectGui(pagesHolder:GetPropertyChangedSignal("AbsoluteSize"), relayout)
 end
 
 buildUi()
 
--- Activity feed and status ---------------------------------------------------
+local function showKeyMasked()
+	ui.keyBox.Text = accessKey ~= "" and MASK or ""
+end
+
+showKeyMasked()
+
+-- Status icon, activity feed, and status ------------------------------------
+
+local GLYPHS = {
+	check = { "checkShort", "checkLong" },
+	dots = { "dot1", "dot2", "dot3" },
+	pause = { "barA", "barB" },
+	dot = { "dotBig" },
+	bang = { "bang" },
+}
+
+local function setGlyph(kind, color)
+	for _, piece in pairs(ui.glyphParts) do
+		piece.Visible = false
+	end
+	for _, name in ipairs(GLYPHS[kind]) do
+		local piece = ui.glyphParts[name]
+		piece.Visible = true
+		if piece:IsA("TextLabel") then
+			piece.TextColor3 = color
+		else
+			piece.BackgroundColor3 = color
+		end
+	end
+end
 
 local function formatAgo(stamp)
 	if not stamp or stamp == 0 then
@@ -770,10 +1146,6 @@ local function formatAgo(stamp)
 	return math.floor(seconds / 3600) .. "h"
 end
 
-local function escapeRich(text)
-	return (tostring(text):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"))
-end
-
 local function kindColor(kind)
 	if kind == "sent" then
 		return palette.accent
@@ -789,17 +1161,12 @@ end
 
 local function renderRow(entry)
 	entry.dot.BackgroundColor3 = kindColor(entry.kind)
-	local text = string.format("<b>%s</b>", escapeRich(entry.label))
-	if entry.detail and entry.detail ~= "" then
-		text ..= string.format(
-			'  <font color="#%s">%s</font>',
-			palette.sub:ToHex(),
-			escapeRich(entry.detail)
-		)
+	entry.title.TextColor3 = entry.kind == "error" and palette.red or palette.text
+	if entry.detailLabel then
+		entry.detailLabel.TextColor3 = palette.sub
 	end
-	entry.text.Text = text
-	entry.text.TextColor3 = entry.kind == "error" and palette.red or palette.text
 	entry.time.TextColor3 = palette.dim
+	entry.divider.BackgroundColor3 = palette.border
 end
 
 local function addLog(kind, label, detail)
@@ -808,46 +1175,87 @@ local function addLog(kind, label, detail)
 	local row = Instance.new("Frame")
 	row.Name = "Row"
 	row.BackgroundTransparency = 1
-	row.Size = UDim2.new(1, 0, 0, 24)
+	row.Size = UDim2.new(1, 0, 0, 0)
+	row.AutomaticSize = Enum.AutomaticSize.Y
 	row.LayoutOrder = -logId
+	padding(row, 9, 0, 0, 0)
+	listLayout(row, Enum.FillDirection.Vertical, 2)
+
+	local top = Instance.new("Frame")
+	top.BackgroundTransparency = 1
+	top.Size = UDim2.new(1, 0, 0, 18)
+	top.LayoutOrder = 1
+	top.Parent = row
 
 	local dot = Instance.new("Frame")
 	dot.AnchorPoint = Vector2.new(0, 0.5)
 	dot.Position = UDim2.new(0, 2, 0.5, 0)
 	dot.Size = UDim2.fromOffset(6, 6)
 	dot.BorderSizePixel = 0
-	dot.Parent = row
+	dot.Parent = top
 	corner(dot, 3)
 
-	local text = Instance.new("TextLabel")
-	text.BackgroundTransparency = 1
-	text.Position = UDim2.fromOffset(16, 0)
-	text.Size = UDim2.new(1, -64, 1, 0)
-	text.Font = Enum.Font.BuilderSans
-	text.TextSize = 13
-	text.RichText = true
-	text.TextXAlignment = Enum.TextXAlignment.Left
-	text.TextTruncate = Enum.TextTruncate.AtEnd
-	text.Parent = row
+	local title = Instance.new("TextLabel")
+	title.BackgroundTransparency = 1
+	title.Position = UDim2.fromOffset(16, 0)
+	title.Size = UDim2.new(1, -72, 1, 0)
+	title.Font = Enum.Font.BuilderSansBold
+	title.TextSize = 13
+	title.Text = label
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.TextTruncate = Enum.TextTruncate.AtEnd
+	title.Parent = top
 
 	local time = Instance.new("TextLabel")
 	time.BackgroundTransparency = 1
 	time.AnchorPoint = Vector2.new(1, 0)
 	time.Position = UDim2.new(1, 0, 0, 0)
-	time.Size = UDim2.new(0, 44, 1, 0)
+	time.Size = UDim2.new(0, 48, 1, 0)
 	time.Font = Enum.Font.BuilderSans
 	time.TextSize = 12
 	time.TextXAlignment = Enum.TextXAlignment.Right
-	time.Parent = row
+	time.Parent = top
+
+	local detailLabel = nil
+	if detail and detail ~= "" then
+		local holder = Instance.new("Frame")
+		holder.BackgroundTransparency = 1
+		holder.Size = UDim2.new(1, 0, 0, 16)
+		holder.LayoutOrder = 2
+		holder.Parent = row
+
+		detailLabel = Instance.new("TextLabel")
+		detailLabel.BackgroundTransparency = 1
+		detailLabel.Position = UDim2.fromOffset(16, 0)
+		detailLabel.Size = UDim2.new(1, -16, 1, 0)
+		detailLabel.Font = Enum.Font.BuilderSans
+		detailLabel.TextSize = 12
+		detailLabel.Text = detail
+		detailLabel.TextXAlignment = Enum.TextXAlignment.Left
+		detailLabel.TextTruncate = Enum.TextTruncate.AtEnd
+		detailLabel.Parent = holder
+	end
+
+	local spacer = Instance.new("Frame")
+	spacer.BackgroundTransparency = 1
+	spacer.Size = UDim2.new(1, 0, 0, 7)
+	spacer.LayoutOrder = 3
+	spacer.Parent = row
+
+	local divider = Instance.new("Frame")
+	divider.BorderSizePixel = 0
+	divider.Size = UDim2.new(1, 0, 0, 1)
+	divider.LayoutOrder = 4
+	divider.Parent = row
 
 	local entry = {
 		row = row,
 		dot = dot,
-		text = text,
+		title = title,
+		detailLabel = detailLabel,
 		time = time,
+		divider = divider,
 		kind = kind,
-		label = label,
-		detail = detail,
 		stamp = os.time(),
 	}
 	table.insert(logRows, entry)
@@ -873,57 +1281,69 @@ local function clearLog()
 	ui.logScroll.CanvasPosition = Vector2.zero
 end
 
-local function trackedCount()
-	local count = 0
-	for script in pairs(scriptToPath) do
-		if script.Parent then
-			count += 1
-		end
-	end
-	return count
-end
-
 local function updateGui()
 	if not widget.Enabled then
 		return
 	end
 
-	local label, color, hint
+	local label, color, glyph, hint
 	if problem == "refused" then
-		label, color, hint = "Can't connect", palette.red, "Tether didn't accept this plugin."
+		label, color, glyph = "Can't connect", palette.red, "bang"
+		if isRemoteAddress(address) then
+			hint = "Enter this server's access key in Settings."
+		else
+			hint = "Tether didn't accept this plugin."
+		end
 	elseif problem == "blocked" then
-		label, color, hint = "Can't connect", palette.red, "Studio blocked the request. Allow it when asked."
+		label, color, glyph = "Can't connect", palette.red, "bang"
+		hint = "Studio blocked the request. Allow it when asked."
 	elseif syncing and serverDown then
-		label, color, hint = "Connecting", palette.amber, "Waiting for Tether to start."
+		label, color, glyph = "Connecting", palette.amber, "dots"
+		hint = "Waiting for Tether to start."
 	elseif syncing then
-		label, color, hint = "Connected", palette.green, "Syncing with " .. address
+		label, color, glyph = "Connected", palette.green, "check"
+		hint = "Syncing with " .. address
 	elseif serverFound then
-		label, color, hint = "Ready", palette.accent, "Tether is running."
+		label, color, glyph = "Ready", palette.accent, "dot"
+		hint = "Tether is running."
 	else
-		label, color, hint = "Not connected", palette.dim, "Waiting for Tether to start."
+		label, color, glyph = "Not connected", palette.dim, "pause"
+		hint = "Waiting for Tether to start."
 	end
 
-	ui.pill.BackgroundColor3 = color
-	ui.pillDot.BackgroundColor3 = color
-	ui.pillLabel.Text = label
-	ui.pillLabel.TextColor3 = color
-	ui.hint.Text = hint
-	ui.hint.TextColor3 = problem and palette.red or palette.sub
+	ui.statusLabel.Text = label
+	ui.detailLabel.Text = hint
+	ui.detailLabel.TextColor3 = problem and palette.red or palette.sub
+	ui.ringStroke.Color = color
+	ui.glowInner.BackgroundColor3 = color
+	ui.glowOuter.BackgroundColor3 = color
+	setGlyph(glyph, color)
 
 	ui.connectButton.Text = syncing and "Disconnect" or "Connect"
 	setButtonState(ui.connectState, syncing and "secondary" or "primary", false)
-	setButtonState(ui.syncAllState, "secondary", not (syncing and initialized and not serverDown))
+	setButtonState(ui.syncAllState, "ghost", not (syncing and initialized and not serverDown))
+
+	local hasProject = serverInfo.project ~= ""
+	ui.projectPill.Text = serverInfo.project
+	ui.projectPill.Visible = hasProject
+	ui.projectBlock.Visible = hasProject
+	ui.projectName.Text = serverInfo.project
+	ui.projectFolder.Text = serverInfo.folder
+
 	ui.resetButton.Visible = address ~= DEFAULT_ADDRESS
+	ui.keyBlock.Visible = isRemoteAddress(address)
+end
 
-	ui.scriptsValue.Text = tostring(trackedCount())
-	ui.sentValue.Text = tostring(changesSent)
-	ui.receivedValue.Text = tostring(changesReceived)
-
-	if lastSyncTime == 0 then
-		ui.lastSync.Text = "No syncs yet"
-	else
-		local ago = formatAgo(lastSyncTime)
-		ui.lastSync.Text = "Last sync " .. (ago == "now" and "just now" or (ago .. " ago"))
+function selectTab(name)
+	activeTab = name
+	for key, page in pairs(ui.pages) do
+		page.Visible = key == name
+	end
+	for key, tab in pairs(tabButtons) do
+		local active = key == name
+		tab.button.TextColor3 = active and palette.text or palette.dim
+		tab.button.Font = active and Enum.Font.BuilderSansBold or Enum.Font.BuilderSansMedium
+		tab.line.Visible = active
 	end
 end
 
@@ -935,9 +1355,13 @@ local function applyTheme()
 	for _, state in ipairs(buttons) do
 		refreshButton(state, false)
 	end
+	for _, item in ipairs(switches) do
+		refreshSwitch(item, false)
+	end
 	for _, entry in ipairs(logRows) do
 		renderRow(entry)
 	end
+	selectTab(activeTab)
 	updateGui()
 end
 
@@ -949,13 +1373,13 @@ local function showToast(message)
 	local toast = ui.toast
 	ui.toastMessage.Text = message
 	toast.Visible = true
-	toast.Position = UDim2.new(1, -PAD, 1, -PAD + 16)
+	toast.Position = UDim2.new(1, -PAD, 1, -(TAB_BAR + PAD) + 16)
 	toast.GroupTransparency = 1
 	toastShown = true
 	TweenService:Create(
 		toast,
 		TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
-		{ Position = UDim2.new(1, -PAD, 1, -PAD), GroupTransparency = 0 }
+		{ Position = UDim2.new(1, -PAD, 1, -(TAB_BAR + PAD)), GroupTransparency = 0 }
 	):Play()
 end
 
@@ -968,7 +1392,7 @@ local function hideToast()
 	local tween = TweenService:Create(
 		toast,
 		TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.In),
-		{ Position = UDim2.new(1, -PAD, 1, -PAD + 16), GroupTransparency = 1 }
+		{ Position = UDim2.new(1, -PAD, 1, -(TAB_BAR + PAD) + 16), GroupTransparency = 1 }
 	)
 	tween.Completed:Connect(function()
 		if not toastShown then
@@ -992,7 +1416,7 @@ end
 
 local function request(method, path, body)
 	local ok, response = pcall(function()
-		local headers = { ["X-Tether-Token"] = TETHER_TOKEN }
+		local headers = { ["X-Tether-Token"] = currentToken() }
 		local options = {
 			Url = baseUrl .. path,
 			Method = method,
@@ -1046,6 +1470,29 @@ local function classify(err, status)
 	return "offline"
 end
 
+-- Remembers the project name and folder the server reports (if it does).
+local function storeInfo(health)
+	local project, folder = "", ""
+	if type(health) == "table" then
+		if type(health.project) == "string" then
+			project = health.project
+		end
+		if type(health.folder) == "string" then
+			folder = health.folder
+		end
+	end
+	serverInfo.project = project
+	serverInfo.folder = folder
+end
+
+local function refreshInfo()
+	local health = request("GET", "/health")
+	if type(health) == "table" then
+		storeInfo(health)
+		updateGui()
+	end
+end
+
 -- Logs only when the connection state actually changes.
 local function setLink(state)
 	if linkState == state then
@@ -1062,8 +1509,10 @@ local function setLink(state)
 		addLog("success", label, address)
 		hasBeenOnline = true
 		hideToast()
+		task.spawn(refreshInfo)
 	else
 		serverDown = true
+		storeInfo(nil)
 		if initialized then
 			needsResync = true
 		end
@@ -1188,8 +1637,6 @@ function sendScript(script)
 	end
 
 	markOnline()
-	changesSent += 1
-	lastSyncTime = os.time()
 	addLog("sent", "Sent", path)
 	return true
 end
@@ -1362,8 +1809,6 @@ local function sendAll()
 				return false
 			end
 			count += 1
-			changesSent += 1
-			lastSyncTime = os.time()
 		end
 	end
 
@@ -1401,8 +1846,6 @@ local function pullMissing()
 	end
 
 	if created > 0 then
-		changesReceived += created
-		lastSyncTime = os.time()
 		addLog("received", "Received", created .. (created == 1 and " script" or " scripts"))
 	end
 	return true
@@ -1447,15 +1890,11 @@ local function applyChanges()
 
 			if target and target.Parent then
 				if applyContent(target, change.content) then
-					changesReceived += 1
-					lastSyncTime = os.time()
 					addLog("received", "Received", change.path)
 				end
 			else
 				local created = createFromPath(change.path, change.content)
 				if created then
-					changesReceived += 1
-					lastSyncTime = os.time()
 					addLog("received", "Received", change.path)
 				end
 			end
@@ -1543,7 +1982,7 @@ function stopSync()
 	updateGui()
 end
 
--- Address changes -----------------------------------------------------------
+-- Address and key changes ---------------------------------------------------
 
 local function applyAddress(text)
 	local normalized = normalizeAddress(text)
@@ -1563,7 +2002,27 @@ local function applyAddress(text)
 	plugin:SetSetting("TetherAddress", address)
 	serverFound = false
 	problem = nil
+	storeInfo(nil)
 	hideToast()
+
+	if syncing then
+		stopSync()
+		startSync()
+	end
+	updateGui()
+end
+
+local function applyKey(text)
+	text = trim(text)
+	if text ~= "" and not text:match("^[%w%-_]+$") then
+		addLog("error", "Key isn't valid")
+		showKeyMasked()
+		return
+	end
+	accessKey = text
+	plugin:SetSetting("TetherKey", accessKey)
+	problem = nil
+	showKeyMasked()
 
 	if syncing then
 		stopSync()
@@ -1594,26 +2053,49 @@ end)
 
 connectGui(ui.clearButton.MouseButton1Click, clearLog)
 
-connectGui(ui.notifyButton.MouseButton1Click, function()
-	notifyEnabled = not notifyEnabled
-	plugin:SetSetting("TetherNotify", notifyEnabled)
-	ui.notifyButton.Text = notifyEnabled and "Alerts on" or "Alerts off"
-	if not notifyEnabled then
+connectGui(ui.projectPill.MouseButton1Click, function()
+	selectTab("settings")
+end)
+
+ui.notifySwitch.onChange = function(value)
+	notifyEnabled = value
+	plugin:SetSetting("TetherNotify", value)
+	if not value then
 		hideToast()
 	end
-end)
+end
+
+ui.autoSwitch.onChange = function(value)
+	autoConnect = value
+	plugin:SetSetting("TetherAutoConnect", value)
+end
 
 connectGui(ui.resetButton.MouseButton1Click, function()
 	applyAddress(DEFAULT_ADDRESS)
 end)
 
 connectGui(ui.addressBox.Focused, function()
-	ui.inputStroke.Color = palette.accent
+	ui.addressStroke.Color = palette.accent
 end)
 
 connectGui(ui.addressBox.FocusLost, function()
-	ui.inputStroke.Color = palette.border
+	ui.addressStroke.Color = palette.border
 	applyAddress(ui.addressBox.Text)
+end)
+
+connectGui(ui.keyBox.Focused, function()
+	ui.keyStroke.Color = palette.accent
+	ui.keyBox.Text = accessKey
+end)
+
+connectGui(ui.keyBox.FocusLost, function()
+	ui.keyStroke.Color = palette.border
+	local text = trim(ui.keyBox.Text)
+	if text == MASK or text == accessKey then
+		showKeyMasked()
+	else
+		applyKey(text)
+	end
 end)
 
 connectGui(ui.toastAccept.MouseButton1Click, function()
@@ -1637,6 +2119,7 @@ end)
 connectGui(widget:GetPropertyChangedSignal("Enabled"), function()
 	toolbarButton:SetActive(widget.Enabled)
 	if widget.Enabled then
+		ui.relayout()
 		updateGui()
 	end
 end)
@@ -1648,6 +2131,7 @@ task.spawn(function()
 			local health, err, status = request("GET", "/health")
 			if health then
 				problem = nil
+				storeInfo(health)
 				if not serverFound then
 					serverFound = true
 					promptConnect()
@@ -1655,6 +2139,7 @@ task.spawn(function()
 			else
 				local kind = classify(err, status)
 				serverFound = false
+				storeInfo(nil)
 				problem = (kind == "refused" or kind == "blocked") and kind or nil
 				hideToast()
 			end
@@ -1678,9 +2163,10 @@ task.spawn(function()
 end)
 
 refreshMapping()
+selectTab("sync")
 updateGui()
 
-if plugin:GetSetting("TetherSyncing") == true then
+if autoConnect and plugin:GetSetting("TetherSyncing") == true then
 	startSync()
 end
 

@@ -183,6 +183,8 @@ class TetherApp:
         # True when listening on the network. Host names can't be checked then,
         # so the access key is the only gate.
         self.allow_any_host = False
+        self.project = ""
+        self.folder_label = ""
         self.lock = threading.Lock()
         self.snapshot: Dict[str, int] = folder.snapshot()
         self.self_writes: Dict[str, str] = {}
@@ -296,6 +298,8 @@ class TetherHandler(BaseHTTPRequestHandler):
                     "ok": True,
                     "version": VERSION,
                     "port": self.server.app.port,
+                    "project": self.server.app.project,
+                    "folder": self.server.app.folder_label,
                 })
             elif method == "GET" and path == "/files":
                 self._json(200, self.server.app.list_files())
@@ -539,6 +543,10 @@ def run_server(
 
         app = TetherApp(SyncFolder(sync_path), token)
         app.allow_any_host = host != LOCAL_HOST
+        app.project = str(config.get("active") or "")
+        shown = str(sync_path)
+        home = str(Path.home())
+        app.folder_label = ("~" + shown[len(home):]) if shown.startswith(home) else shown
         preferred = int(port or config.get("port") or DEFAULT_PORT)
         chosen = preferred
         for candidate in range(preferred, preferred + 50):
