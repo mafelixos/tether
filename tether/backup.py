@@ -1,0 +1,63 @@
+"""Zip backups of a project's scripts."""
+
+from __future__ import annotations
+
+import os
+import re
+import time
+import zipfile
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+from .paths import backups_dir
+
+KEEP = 10
+_NAME = re.compile(r"^(?P<name>.+)-\d{8}-\d{6}\.zip$")
+
+
+def list_backups(project: Optional[str] = None) -> List[Path]:
+    """Backups, oldest first. Pass a project name to see only its backups."""
+    folder = backups_dir()
+    if not folder.is_dir():
+        return []
+    found = []
+    for path in sorted(folder.glob("*.zip")):
+        match = _NAME.match(path.name)
+        if match and (project is None or match.group("name") == project):
+            found.append(path)
+    return found
+
+
+def prune(project: str) -> None:
+    """Keep only the newest backups of this project."""
+    for old in list_backups(project)[:-KEEP]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+
+
+def create_backup(project: str, folder: Path) -> Tuple[Path, int]:
+    """Zip every .lua file in the folder. Returns (zip path, file count)."""
+    folder = Path(folder)
+    if not folder.is_dir():
+        raise FileNotFoundError("The project folder doesn't exist.")
+    backups_dir().mkdir(parents=True, exist_ok=True)
+    target = backups_dir() / ("%s-%s.zip" % (project, time.strftime("%Y%m%d-%H%M%S")))
+
+    count = 0
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
+        for dirpath, dirnames, filenames in os.walk(folder, followlinks=False):
+            dirnames[:] = sorted(name for name in dirnames if not name.startswith("."))
+            for name in sorted(filenames):
+                full = Path(dirpath) / name
+                if not name.lower().endswith(".lua") or full.is_symlink():
+                    continue
+                archive.write(full, full.relative_to(folder).as_posix())
+                count += 1
+
+    if count == 0:
+        target.unlink()
+        return target, 0
+    prune(project)
+    return target, count
