@@ -34,7 +34,7 @@ before reporting a problem.
   path is resolved and must stay inside the sync folder, so a symlink can't
   lead outside it.
 - **Oversized requests.** Request bodies and single scripts are limited to
-  5 MB, and the server refuses to list more than 5,000 files.
+  5 MB, and the server refuses to list more than 50,000 files.
 - **Half-written files.** Writes go to a temporary file in the same folder and
   are then renamed into place.
 - **A folder that's too broad.** `tether set folder` and `--path` refuse your
