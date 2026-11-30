@@ -18,7 +18,9 @@ local TOP_BAR = 48
 local TAB_BAR = 48
 local MASK = string.rep("•", 12)
 
-local REQUEST_BUDGET = 400 -- Studio allows about 500 requests a minute; stay under it
+-- Studio allows about 500 HTTP requests a minute, so scripts go in batches
+-- and the plugin keeps itself under that limit.
+local REQUEST_BUDGET = 400
 local BATCH_FILES = 100
 local BATCH_BYTES = 400000
 local PAGE_FILES = 100
@@ -164,7 +166,38 @@ local function getServiceFor(instance)
 	return nil
 end
 
-local function buildBasePath(script)
+-- File names follow Rojo's convention:
+--   Script -> Name.server.lua, LocalScript -> Name.client.lua, ModuleScript -> Name.lua
+local function extensionFor(script)
+	if script:IsA("LocalScript") then
+		return ".client.lua"
+	end
+	if script:IsA("ModuleScript") then
+		return ".lua"
+	end
+	return ".server.lua"
+end
+
+-- Reads a file name back into a script name and a class.
+local function parseScriptFile(fileName)
+	local stem = string.match(fileName, "^(.+)%.server%.lua$")
+	if stem then
+		return stem, "Script"
+	end
+	stem = string.match(fileName, "^(.+)%.client%.lua$")
+	if stem then
+		return stem, "LocalScript"
+	end
+	stem = string.match(fileName, "^(.+)%.lua$")
+	if stem then
+		return stem, "ModuleScript"
+	end
+	return nil, nil
+end
+
+-- Splits a script's path into its folder part, its name, and its extension,
+-- for example "StarterGui/Menu (ScreenGui)/", "Click", ".client.lua".
+local function buildPathParts(script)
 	local service = getServiceFor(script)
 	if not service then
 		return nil
@@ -188,8 +221,7 @@ local function buildBasePath(script)
 		table.insert(segments, name)
 	end
 
-	table.insert(segments, sanitize(script.Name) .. ".lua")
-	return table.concat(segments, "/")
+	return table.concat(segments, "/") .. "/", sanitize(script.Name), extensionFor(script)
 end
 
 local function refreshMapping()
@@ -201,12 +233,14 @@ local function refreshMapping()
 		if service then
 			for _, instance in ipairs(service:GetDescendants()) do
 				if isScript(instance) then
-					local basePath = buildBasePath(instance)
-					if basePath then
-						local path = basePath
+					local folder, stem, extension = buildPathParts(instance)
+					if folder then
+						local path = folder .. stem .. extension
 						local suffix = 2
 						while newPathToScript[path] do
-							path = (basePath:gsub("%.lua$", "_" .. suffix .. ".lua"))
+							-- The number goes before the extension, so the
+							-- kind of script is still clear from the name.
+							path = folder .. stem .. "_" .. suffix .. extension
 							suffix += 1
 						end
 						newPathToScript[path] = instance
@@ -219,16 +253,6 @@ local function refreshMapping()
 
 	pathToScript = newPathToScript
 	scriptToPath = newScriptToPath
-end
-
-local function inferScriptClass(serviceName)
-	if serviceName == "StarterGui" or serviceName == "StarterPlayer" or serviceName == "ReplicatedFirst" then
-		return "LocalScript"
-	end
-	if serviceName == "ReplicatedStorage" or serviceName == "ServerStorage" then
-		return "ModuleScript"
-	end
-	return "Script"
 end
 
 -- Theme and widgets ---------------------------------------------------------
@@ -1509,48 +1533,6 @@ local function request(method, path, body)
 	return result, err, status
 end
 
-
--- Restore the connection/status helpers referenced by the sync code.
-local function storeInfo(info)
-	if type(info) == "table" then
-		serverInfo.project = type(info.project) == "string" and info.project or ""
-		serverInfo.folder = type(info.folder) == "string" and info.folder or ""
-	else
-		serverInfo.project = ""
-		serverInfo.folder = ""
-	end
-	updateGui()
-end
-
-local function refreshInfo()
-	local info = request("GET", "/health")
-	if info then
-		storeInfo(info)
-		return true
-	end
-	storeInfo(nil)
-	return false
-end
-
-local function setLink(kind)
-	linkState = kind
-	serverDown = kind ~= "online"
-	problem = (kind == "refused" or kind == "blocked") and kind or nil
-	if kind == "online" then
-		serverFound = true
-	end
-	updateGui()
-end
-
-local function markOnline()
-	linkState = "online"
-	serverDown = false
-	serverFound = true
-	problem = nil
-	lastHttpError = nil
-	updateGui()
-end
-
 -- Sorts a failed request into "throttled", "refused", "blocked", "offline", or "error".
 local function classify(err, status)
 	if isThrottled(err, status) then
@@ -1571,6 +1553,75 @@ local function classify(err, status)
 	return "offline"
 end
 
+-- Remembers the project name and folder the server reports (if it does).
+local function storeInfo(health)
+	local project, folder = "", ""
+	if type(health) == "table" then
+		if type(health.project) == "string" then
+			project = health.project
+		end
+		if type(health.folder) == "string" then
+			folder = health.folder
+		end
+	end
+	serverInfo.project = project
+	serverInfo.folder = folder
+end
+
+local function refreshInfo()
+	local health = request("GET", "/health")
+	if type(health) == "table" then
+		storeInfo(health)
+		updateGui()
+	end
+end
+
+-- Logs only when the connection state actually changes.
+local function setLink(state)
+	if linkState == state then
+		return
+	end
+	local previous = linkState
+	linkState = state
+
+	if state == "online" then
+		serverDown = false
+		problem = nil
+		lastHttpError = nil
+		local label = (hasBeenOnline and previous ~= nil) and "Reconnected" or "Connected"
+		addLog("success", label, address)
+		hasBeenOnline = true
+		hideToast()
+		task.spawn(refreshInfo)
+	else
+		serverDown = true
+		storeInfo(nil)
+		if initialized then
+			needsResync = true
+		end
+		if state == "refused" then
+			problem = "refused"
+			addLog("error", "Couldn't connect")
+		elseif state == "blocked" then
+			problem = "blocked"
+			addLog("error", "Connection blocked")
+		else
+			problem = nil
+			if hasBeenOnline then
+				addLog("error", "Connection lost")
+			elseif previous == nil then
+				addLog("info", "Waiting for Tether")
+			end
+		end
+	end
+	updateGui()
+end
+
+local function markOnline()
+	lastHttpError = nil
+	setLink("online")
+end
+
 local function handleRequestError(err, status)
 	debugLog(err)
 	local kind = classify(err, status)
@@ -1587,11 +1638,9 @@ local function handleRequestError(err, status)
 	end
 end
 
-
 -- Syncing scripts -----------------------------------------------------------
 
 local connectScript
-local sendScript
 local queueSend
 local createFromPath
 local applyContent
@@ -1760,6 +1809,17 @@ local function splitPath(path)
 	return parts
 end
 
+-- Finds a script by name and class, so a Script and a ModuleScript with the
+-- same name can sit side by side.
+local function findScript(parent, name, className)
+	for _, child in ipairs(parent:GetChildren()) do
+		if child.Name == name and child.ClassName == className then
+			return child
+		end
+	end
+	return nil
+end
+
 function createFromPath(path, content)
 	local segments = splitPath(path)
 	if #segments < 2 then
@@ -1803,19 +1863,19 @@ function createFromPath(path, content)
 		end
 	end
 
-	local fileName = segments[#segments]
-	local scriptName = string.match(fileName, "^(.+)%.lua$")
+	-- The file name says what kind of script this is.
+	local scriptName, className = parseScriptFile(segments[#segments])
 	if not scriptName then
 		return nil
 	end
 
-	local existing = current:FindFirstChild(scriptName)
-	if existing and isScript(existing) then
+	local existing = findScript(current, scriptName, className)
+	if existing then
 		applyContent(existing, content)
 		return existing
 	end
 
-	local ok, newScript = pcall(Instance.new, inferScriptClass(serviceName))
+	local ok, newScript = pcall(Instance.new, className)
 	if not ok then
 		return nil
 	end
@@ -1891,10 +1951,53 @@ local function sendAll()
 	return true
 end
 
+-- A plain .lua file from an earlier version of Tether, for a Script or a
+-- LocalScript that Studio already has under the new name. Returns the new
+-- path, but only when the code is identical so no edit is ever lost.
+local function legacyNameFor(path, content)
+	if string.match(path, "%.server%.lua$") or string.match(path, "%.client%.lua$") then
+		return nil
+	end
+	local stem = string.match(path, "^(.+)%.lua$")
+	if not stem then
+		return nil
+	end
+	for _, extension in ipairs({ ".server.lua", ".client.lua" }) do
+		local candidate = stem .. extension
+		local script = pathToScript[candidate]
+		if script and script.Source == content then
+			return candidate
+		end
+	end
+	return nil
+end
+
+local function sendRenames(renames)
+	local renamed = 0
+	local index = 1
+	while index <= #renames do
+		local chunk = {}
+		for position = index, math.min(index + 399, #renames) do
+			table.insert(chunk, renames[position])
+		end
+		local result, err, status = request("POST", "/studio-renames", { renames = chunk })
+		if not result then
+			if status ~= 404 then -- 404: an older server that can't rename
+				handleRequestError(err, status)
+			end
+			return renamed
+		end
+		renamed += tonumber(result.renamed) or 0
+		index += 400
+	end
+	return renamed
+end
+
 local function pullMissing()
 	refreshMapping()
 
 	local created, offset = 0, 0
+	local renames = {}
 	while syncing do
 		local data, err, status = request("GET", "/files?offset=" .. offset .. "&limit=" .. PAGE_FILES)
 		if not data then
@@ -1920,7 +2023,10 @@ local function pullMissing()
 				and type(file.content) == "string"
 				and not pathToScript[file.path]
 			then
-				if createFromPath(file.path, file.content) then
+				local newPath = legacyNameFor(file.path, file.content)
+				if newPath then
+					table.insert(renames, { from = file.path, to = newPath })
+				elseif createFromPath(file.path, file.content) then
 					created += 1
 					if created % 50 == 0 then
 						task.wait()
@@ -1937,6 +2043,13 @@ local function pullMissing()
 
 	if created > 0 then
 		addLog("received", "Received", created .. (created == 1 and " script" or " scripts"))
+	end
+
+	if #renames > 0 then
+		local renamed = sendRenames(renames)
+		if renamed > 0 then
+			addLog("info", "Renamed", renamed .. (renamed == 1 and " file" or " files") .. " to the new names")
+		end
 	end
 	return true
 end
@@ -2045,6 +2158,7 @@ function startSync()
 	needsResync = false
 	lastHttpError = nil
 	lastRetry = 0
+	batchSupported = true
 	pending = {}
 	pendingScheduled = false
 	ignoreSource = {}

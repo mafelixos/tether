@@ -124,6 +124,29 @@ class SyncFolder:
         found.sort(key=lambda item: item["path"])
         return found
 
+    def list_page(self, offset: int, limit: int, max_bytes: int):
+        """One page of files: (files, next offset or None, total)."""
+        paths = sorted(self._walk())
+        if len(paths) > MAX_FILES:
+            raise TooManyFiles("Too many files.")
+        total = len(paths)
+        files: List[Dict[str, str]] = []
+        used = 0
+        index = max(0, offset)
+        while index < total and len(files) < limit:
+            try:
+                normalised, resolved = safe_path(self.root, paths[index])
+                content = resolved.read_text(encoding="utf-8")
+            except (InvalidPath, OSError, UnicodeError):
+                index += 1
+                continue
+            if files and used + len(content) > max_bytes:
+                break
+            files.append({"path": normalised, "content": content})
+            used += len(content)
+            index += 1
+        return files, (index if index < total else None), total
+
     def read(self, relative: str) -> str:
         _, resolved = safe_path(self.root, relative)
         return resolved.read_text(encoding="utf-8")
@@ -165,28 +188,15 @@ class SyncFolder:
         normalised, resolved, _ = self.write_checked(relative, content)
         return normalised, resolved
 
-    def list_page(self, offset: int, limit: int, max_bytes: int):
-        """One page of files: (files, next offset or None, total)."""
-        paths = sorted(self._walk())
-        if len(paths) > MAX_FILES:
-            raise TooManyFiles("Too many files.")
-        total = len(paths)
-        files: List[Dict[str, str]] = []
-        used = 0
-        index = max(0, offset)
-        while index < total and len(files) < limit:
-            try:
-                normalised, resolved = safe_path(self.root, paths[index])
-                content = resolved.read_text(encoding="utf-8")
-            except (InvalidPath, OSError, UnicodeError):
-                index += 1
-                continue
-            if files and used + len(content) > max_bytes:
-                break
-            files.append({"path": normalised, "content": content})
-            used += len(content)
-            index += 1
-        return files, (index if index < total else None), total
+    def rename(self, old: str, new: str) -> Optional[Tuple[str, str, Path]]:
+        """Rename a script file. Never overwrites and never leaves the folder."""
+        old_name, old_path = safe_path(self.root, old)
+        new_name, new_path = safe_path(self.root, new)
+        if old_name == new_name or not old_path.is_file() or new_path.exists():
+            return None
+        new_path.parent.mkdir(parents=True, exist_ok=True)
+        os.rename(old_path, new_path)
+        return old_name, new_name, new_path
 
     def snapshot(self) -> Dict[str, int]:
         result: Dict[str, int] = {}
@@ -221,6 +231,7 @@ class TetherApp:
         # True when listening on the network. Host names can't be checked then,
         # so the access key is the only gate.
         self.allow_any_host = False
+        # Shown in the plugin's window.
         self.project = ""
         self.folder_label = ""
         self.lock = threading.Lock()
@@ -268,6 +279,31 @@ class TetherApp:
                 "Synced %d %s", changed_count, "script" if changed_count == 1 else "scripts"
             )
         return changed_count
+
+    def rename_files(self, pairs) -> int:
+        """Rename scripts for the new file naming. Returns how many were renamed."""
+        renamed = 0
+        for old, new in pairs:
+            try:
+                result = self.folder.rename(old, new)
+            except (InvalidPath, OSError):
+                continue
+            if result is None:
+                continue
+            old_name, new_name, new_path = result
+            try:
+                mtime = new_path.stat().st_mtime_ns
+            except OSError:
+                mtime = 0
+            with self.lock:
+                self.snapshot.pop(old_name, None)
+                self.snapshot[new_name] = mtime
+                self.self_writes.pop(old_name, None)
+                self.pending.pop(old_name, None)
+            renamed += 1
+        if renamed:
+            LOGGER.info("Renamed %d %s", renamed, "script" if renamed == 1 else "scripts")
+        return renamed
 
     def take_changes(
         self, limit: int = MAX_PAGE_FILES, max_bytes: int = MAX_PAGE_BYTES
@@ -409,6 +445,21 @@ class TetherHandler(BaseHTTPRequestHandler):
                     items.append((entry["path"], entry["content"]))
                 changed = app.write_files(items)
                 self._json(200, {"ok": True, "received": len(items), "changed": changed})
+            elif method == "POST" and path == "/studio-renames":
+                body = self._read_json()
+                entries = body.get("renames")
+                if not isinstance(entries, list) or len(entries) > MAX_BATCH_FILES:
+                    raise _HTTPError(400, "That request isn't valid.")
+                pairs = []
+                for entry in entries:
+                    if (
+                        not isinstance(entry, dict)
+                        or not isinstance(entry.get("from"), str)
+                        or not isinstance(entry.get("to"), str)
+                    ):
+                        raise _HTTPError(400, "That request isn't valid.")
+                    pairs.append((entry["from"], entry["to"]))
+                self._json(200, {"ok": True, "renamed": app.rename_files(pairs)})
             else:
                 raise _HTTPError(404, "Not found.")
         except _HTTPError as exc:

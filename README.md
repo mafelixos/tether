@@ -7,16 +7,16 @@ happens.
 
 It consists of a small local server and a Studio plugin. Studio's hierarchy is
 mirrored as folders and `.lua` files, so a script in `ServerScriptService`
-appears as `ServerScriptService/Main.lua` on disk. Tether is written in Python
-using only the standard library.
+appears as `ServerScriptService/Main.server.lua` on disk. Tether is written in
+Python using only the standard library.
 
 Tether is an independent project. It is not affiliated with or endorsed by
 Roblox or the Rojo project.
 
 ## Features
 
-- Two-way sync of `Script`, `LocalScript`, and `ModuleScript` objects as
-  `.lua` files
+- Two-way sync of `Script`, `LocalScript`, and `ModuleScript` objects, using
+  Rojo's file naming (`.server.lua`, `.client.lua`, and `.lua`)
 - Studio hierarchy preserved as folders, including GUI containers
 - Multiple projects, with one command to switch between them
 - Zip backups of a project's scripts
@@ -79,19 +79,31 @@ run `tether stop`. Run `tether start` at the beginning of a work session.
 
 ## How syncing works
 
-Each script becomes a `.lua` file whose path follows its location in Studio.
-Only services that contain scripts get a folder.
+Each script becomes a file whose name shows what kind of script it is. This
+follows the same convention as Rojo.
+
+| Studio object | File name |
+|---|---|
+| `Script` | `Name.server.lua` |
+| `LocalScript` | `Name.client.lua` |
+| `ModuleScript` | `Name.lua` |
+
+The path follows the script's location in Studio. Only services that contain
+scripts get a folder.
 
 ```
 ServerScriptService/
-  Main.lua
+  Main.server.lua
 ReplicatedStorage/
   Modules/
     Utils.lua
+StarterPlayer/
+  StarterPlayerScripts/
+    Client.client.lua
 StarterGui/
   MainMenu (ScreenGui)/
     Frame (Frame)/
-      PlayButton.lua
+      PlayButton.client.lua
 ```
 
 The following services are synchronized: ServerScriptService,
@@ -102,11 +114,14 @@ GUI objects between a service and a script become folders named
 `Name (ClassName)`. Only scripts inside a GUI are synchronized, not its layout.
 Characters that are not allowed in file names (`/ \ : * ? " < > |`) are replaced
 with an underscore, and scripts that would share a path receive a numeric
-suffix (`_2`, `_3`).
+suffix before the extension (`Name_2.server.lua`).
 
-A file created on disk becomes a `LocalScript` under StarterGui, StarterPlayer,
-or ReplicatedFirst, a `ModuleScript` under ReplicatedStorage or ServerStorage,
-and a `Script` elsewhere. The class can be changed in Studio afterwards.
+A file created on disk becomes the kind of script its name indicates, in
+whichever service it is placed. A plain `.lua` file is always a `ModuleScript`,
+so a script that should run on its own needs `.server.lua` or `.client.lua`. A
+`Script` and a `ModuleScript` with the same name can sit next to each other
+(`Main.server.lua` and `Main.lua`). A `Script` whose `RunContext` is set to
+Client is still stored as `.server.lua`.
 
 ### Conflicts and deletions
 
@@ -118,6 +133,13 @@ Tether never deletes scripts, in Studio or on disk. Removing a script on one
 side does not remove it on the other, and a script deleted only in Studio is
 restored the next time the plugin connects. To remove a script permanently,
 delete it in both places.
+
+### Large projects
+
+Studio limits plugins to roughly 500 HTTP requests per minute, so the plugin
+sends scripts in batches and stays under that limit on its own. Connecting a
+project with thousands of scripts takes a short while. If the plugin has to
+slow down, the Activity tab says so.
 
 ## Command reference
 
@@ -222,6 +244,15 @@ This replaces Tether's private copy and the plugin while keeping your settings
 and projects. Restart Studio afterwards. `tether update` reports when a newer
 release exists.
 
+### Files from earlier versions
+
+Earlier versions stored every script as a plain `.lua` file. When the plugin
+connects, it renames those files to the new names for any `Script` or
+`LocalScript` that Studio already has with identical code. Files whose code
+differs are left alone, and they are treated as `ModuleScript` files like any
+other plain `.lua` file. Run `tether backup` before you update a project that
+has unsynchronized edits on either side.
+
 ## Troubleshooting
 
 ### "No folder is set yet"
@@ -257,6 +288,11 @@ or run `python -m tether` from the folder you downloaded.
 Confirm that the window shows Connected and that the script is in one of the
 synchronized services. The Activity tab shows what was sent and received, and
 `tether logs -f` follows the server log while you work.
+
+### A file I created on disk became a ModuleScript
+
+A plain `.lua` file is always a `ModuleScript`. Rename it to `.server.lua` for a
+`Script` or `.client.lua` for a `LocalScript`.
 
 ### macOS asks for access to the Documents folder
 
