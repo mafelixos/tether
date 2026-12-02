@@ -60,6 +60,7 @@ class ShimTests(unittest.TestCase):
                     self.assertNotIn(str(REPO_ROOT), text)
                     self.assertEqual(config["command_path"], str(target))
 
+    @unittest.skipIf(os.name == "nt", "Windows has no shell rc file")
     def test_the_path_line_points_at_the_command_folder(self):
         with tempfile.TemporaryDirectory() as tmp:
             rc = Path(tmp) / ".zshrc"
@@ -77,10 +78,14 @@ class ShimTests(unittest.TestCase):
     def test_a_path_entry_with_a_trailing_slash_still_counts(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp) / "bin"
+            other = Path(tmp) / "other"
+            # Use the platform's separator: ":" on POSIX, ";" on Windows.
             with mock.patch.object(shim, "bin_dir", return_value=folder):
-                with mock.patch.dict(os.environ, {"PATH": "/usr/bin:%s/" % folder}):
+                entries = os.pathsep.join([str(other), str(folder) + os.sep])
+                with mock.patch.dict(os.environ, {"PATH": entries}):
                     self.assertTrue(shim.on_path())
-                with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/opt/bin"}):
+                entries = os.pathsep.join([str(other), str(Path(tmp) / "opt")])
+                with mock.patch.dict(os.environ, {"PATH": entries}):
                     self.assertFalse(shim.on_path())
 
 
