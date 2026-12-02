@@ -7,8 +7,9 @@ happens.
 
 It consists of a small local server and a Studio plugin. Studio's hierarchy is
 mirrored as folders and `.lua` files, so a script in `ServerScriptService`
-appears as `ServerScriptService/Main.server.lua` on disk. Tether is written in
-Python using only the standard library.
+appears as `ServerScriptService/Main.server.lua` on disk. `.luau` files are
+accepted as well, and a project written with them keeps that spelling. Tether
+is written in Python using only the standard library.
 
 Tether is an independent project. It is not affiliated with or endorsed by
 Roblox or the Rojo project.
@@ -16,8 +17,10 @@ Roblox or the Rojo project.
 ## Features
 
 - Two-way sync of `Script`, `LocalScript`, and `ModuleScript` objects, using
-  Rojo's file naming (`.server.lua`, `.client.lua`, and `.lua`)
+  Rojo's file naming (`.server.lua`, `.client.lua`, and `.lua`; `.luau` works too)
 - Studio hierarchy preserved as folders, including GUI containers
+- Renames and deletions travel both ways
+- Conflicting edits wait in a Review tab instead of overwriting either side
 - Multiple projects, with one command to switch between them
 - Zip backups of a project's scripts
 - Optional access from another computer on the same network
@@ -112,27 +115,51 @@ ReplicatedFirst, and Workspace.
 
 GUI objects between a service and a script become folders named
 `Name (ClassName)`. Only scripts inside a GUI are synchronized, not its layout.
-Characters that are not allowed in file names (`/ \ : * ? " < > |`) are replaced
-with an underscore, and scripts that would share a path receive a numeric
-suffix before the extension (`Name_2.server.lua`).
+
+Studio allows names that a disk does not, so a name is escaped instead of being
+replaced. A character that is not allowed in a file name is written as `~` and
+two hex digits: `Foo?` becomes `Foo~3F`, and a name that ends in a dot or a
+space keeps it the same way. Names Windows keeps for devices (`CON`, `NUL`,
+`LPT1`) are escaped too. Two names that differ only in case would merge on
+Windows and macOS, so the later one gets a numeric suffix. The escape can
+always be undone, so a folder copied between computers never renames a script
+by accident. Scripts that would still share a path receive a numeric suffix
+before the extension (`Name_2.server.lua`).
 
 A file created on disk becomes the kind of script its name indicates, in
 whichever service it is placed. A plain `.lua` file is always a `ModuleScript`,
 so a script that should run on its own needs `.server.lua` or `.client.lua`. A
 `Script` and a `ModuleScript` with the same name can sit next to each other
 (`Main.server.lua` and `Main.lua`). A `Script` whose `RunContext` is set to
-Client is still stored as `.server.lua`.
+Client is still stored as `.server.lua`. `.luau` works wherever `.lua` does; a
+file written as `Main.server.luau` stays a `.luau` file even though Studio
+always calls the script `Main.server.lua`.
 
 ### Conflicts and deletions
 
-When the plugin connects, scripts that exist only on disk are created in
-Studio. If a script exists in both places, the version in Studio replaces the
-file on disk. Run `tether backup` first if you are unsure which copy is newer.
+Tether remembers the last version both sides agreed on, so it can tell which
+side changed since then:
 
-Tether never deletes scripts, in Studio or on disk. Removing a script on one
-side does not remove it on the other, and a script deleted only in Studio is
-restored the next time the plugin connects. To remove a script permanently,
-delete it in both places.
+- Changed on disk only: the file is written into Studio.
+- Changed in Studio only: the script is written to disk.
+- Changed on both sides: nothing is overwritten. The script appears in the
+  Review tab, and you choose **Keep Studio** or **Keep disk**. Further edits on
+  either side update that Review item instead of overwriting the other side.
+- Renamed on either side: it is renamed on the other, not deleted and made again.
+- Deleted on either side: it is deleted on the other.
+- Moved out of the synchronized services: the disk file is left alone and stops
+  syncing until the script comes back.
+
+A rename made while Tether was off is recognised by its content and moved, so
+it does not look like a deletion or ask for a large-delete confirmation. When
+two scripts have exactly the same code, Tether cannot tell which one moved, so
+it copies the new script and removes the old one instead of guessing. If that
+affects more than 20 scripts, it asks first like any other large delete.
+
+Deleting a lot at once takes a deliberate click. When opening a project would
+remove more than 20 scripts, Tether asks first and shows how many files are
+involved, so a half-finished folder or the wrong project cannot empty your
+Studio place. Run `tether backup` before a large clean-up if you are unsure.
 
 ### Large projects
 
@@ -163,7 +190,7 @@ slow down, the Activity tab says so.
 | `tether project remove <name>` | Forget a project without touching its files |
 | `tether backup [--list]` | Create a zip backup of the active project, or list backups |
 | `tether logs [-n lines] [-f]` | Show the log; `-f` follows new output |
-| `tether update` | Check whether a newer version is available |
+| `tether update` | Install the latest version (`--check` only checks) |
 
 Running `tether` with no arguments installs it the first time and shows the
 status afterwards. `install`, `start`, and `run` also accept `--path`, `--port`,
@@ -239,10 +266,19 @@ Settings are managed with `tether set` and `tether project`.
 
 ## Updating
 
-Download the new version and run `python3 -m tether install` from its folder.
-This replaces Tether's private copy and the plugin while keeping your settings
-and projects. Restart Studio afterwards. `tether update` reports when a newer
-release exists.
+```sh
+tether update
+```
+
+This installs the latest release in place: it stops the server, replaces the
+program (or Tether's private copy), refreshes the Studio plugin, and starts the
+server again if it was running. Your settings, projects, and scripts are not
+touched. Restart Studio afterwards so it loads the new plugin.
+
+`tether update --check` only reports whether a newer release exists, and
+`tether status` shows the same notice. Downloads are checked against the
+SHA-256 published with the release before anything is replaced, so a broken or
+interrupted download leaves the working copy alone.
 
 ### Files from earlier versions
 
@@ -293,6 +329,19 @@ synchronized services. The Activity tab shows what was sent and received, and
 
 A plain `.lua` file is always a `ModuleScript`. Rename it to `.server.lua` for a
 `Script` or `.client.lua` for a `LocalScript`.
+
+### Something is waiting in the Review tab
+
+Both sides changed the same script since the last sync, or opening the project
+would delete a large number of scripts. Tether never guesses: choose **Keep
+Studio** or **Keep disk** for a conflict, and confirm or cancel the deletion
+for a large clean-up. The sync carries on by itself afterwards.
+
+### A script has a strange name on disk
+
+That is the escape described under [How syncing works](#how-syncing-works). It
+is deliberate and reversible; `Foo~3F.lua` is `Foo?` in Studio. Renaming the
+file by hand would create a second script, so change the name in Studio instead.
 
 ### macOS asks for access to the Documents folder
 

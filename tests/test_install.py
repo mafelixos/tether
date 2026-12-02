@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import threading
@@ -59,6 +60,29 @@ class ShimTests(unittest.TestCase):
                     self.assertNotIn(str(REPO_ROOT), text)
                     self.assertEqual(config["command_path"], str(target))
 
+    def test_the_path_line_points_at_the_command_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rc = Path(tmp) / ".zshrc"
+            rc.write_text("# my settings\n", encoding="utf-8")
+            with mock.patch.object(shim, "_rc_file", return_value=rc):
+                with mock.patch.object(shim, "bin_dir", return_value=Path(tmp) / "my bin"):
+                    self.assertEqual(shim.add_to_path(), rc)
+                    # A second install must not add the line twice.
+                    self.assertEqual(shim.add_to_path(), rc)
+            text = rc.read_text(encoding="utf-8")
+            self.assertTrue(text.startswith("# my settings\n"))
+            self.assertEqual(text.count(shim.BLOCK_START), 1)
+            self.assertIn(str(Path(tmp) / "my bin"), text)
+
+    def test_a_path_entry_with_a_trailing_slash_still_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "bin"
+            with mock.patch.object(shim, "bin_dir", return_value=folder):
+                with mock.patch.dict(os.environ, {"PATH": "/usr/bin:%s/" % folder}):
+                    self.assertTrue(shim.on_path())
+                with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/opt/bin"}):
+                    self.assertFalse(shim.on_path())
+
 
 class LanModeTests(unittest.TestCase):
     TOKEN = "lan-token"
@@ -82,12 +106,12 @@ class LanModeTests(unittest.TestCase):
         thread.join(5)
         self.server.server_close()
 
-    def status(self, host, token):
+    def status(self, host, token, path="/health"):
         headers = {"Host": host}
         if token is not None:
             headers["X-Tether-Token"] = token
         request = urllib.request.Request(
-            "http://127.0.0.1:%d/health" % self.port, headers=headers
+            "http://127.0.0.1:%d%s" % (self.port, path), headers=headers
         )
         try:
             with self.opener.open(request, timeout=5) as response:
@@ -105,8 +129,22 @@ class LanModeTests(unittest.TestCase):
 
     def test_network_mode_still_needs_the_key(self):
         self.app.allow_any_host = True
-        self.assertEqual(self.status("192.168.1.23:34872", None), 401)
-        self.assertEqual(self.status("192.168.1.23:34872", "wrong"), 401)
+        self.assertEqual(self.status("192.168.1.23:34872", None, "/files"), 401)
+        self.assertEqual(self.status("192.168.1.23:34872", "wrong", "/files"), 401)
+
+    def test_health_says_when_the_key_is_wrong(self):
+        self.app.allow_any_host = True
+        for token, expected in ((None, False), ("wrong", False), (self.TOKEN, True)):
+            with self.subTest(token=token):
+                headers = {"Host": "192.168.1.23:34872"}
+                if token is not None:
+                    headers["X-Tether-Token"] = token
+                request = urllib.request.Request(
+                    "http://127.0.0.1:%d/health" % self.port, headers=headers
+                )
+                with self.opener.open(request, timeout=5) as response:
+                    payload = json.loads(response.read().decode("utf-8"))
+                self.assertEqual(payload["authorized"], expected)
 
 
 if __name__ == "__main__":

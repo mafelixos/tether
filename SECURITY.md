@@ -1,8 +1,8 @@
 # Security
 
-Tether is a small server that reads and writes `.lua` files on your computer.
-It is built to be safe by default, but it is not a sandbox and it is no
-substitute for reviewing code before you run it.
+Tether is a small server that reads, writes, renames, and deletes `.lua` and
+`.luau` files on your computer. It is built to be safe by default, but it is not
+a sandbox and it is no substitute for reviewing code before you run it.
 
 ## Supported versions
 
@@ -29,20 +29,29 @@ before reporting a problem.
   rejects requests whose `Host` header isn't `localhost` or `127.0.0.1`, which
   blocks DNS-rebinding tricks. In network mode the host name can't be checked,
   so the access key is what stops such a page.
-- **Path tricks.** Tether only accepts `.lua` files. It rejects absolute paths,
-  drive letters, `..`, backslashes, and the characters `: * ? " < > |`. Each
-  path is resolved and must stay inside the sync folder, so a symlink can't
-  lead outside it.
-- **Oversized requests.** Request bodies and single scripts are limited to
-  5 MB, and the server refuses to list more than 50,000 files.
+- **Path tricks.** Tether only accepts `.lua` and `.luau` files. It rejects
+  absolute paths, drive letters, `..`, backslashes, and the characters
+  `: * ? " < > |`. Each path is resolved and must stay inside the sync folder,
+  so a symlink can't lead outside it.
+- **Oversized requests.** Request bodies are limited to 8 MB and single
+  scripts to 5 MB, the server refuses to list more than 50,000 files, and it
+  stops accepting new connections when too many are open at once.
 - **Half-written files.** Writes go to a temporary file in the same folder and
   are then renamed into place.
 - **A folder that's too broad.** `tether set folder` and `--path` refuse your
   home folder and your drive root, so Tether never crawls your whole disk.
 - **A folder chosen for you.** Tether never picks a sync folder on its own.
   Nothing is read or written until you run `tether set folder`.
-- **Accidental data loss.** Tether never deletes scripts, in Studio or on disk.
-  `tether backup` makes a zip of your scripts whenever you want one.
+- **Surprising deletions.** Tether deletes a script when you delete it on the
+  other side, and never on its own. When a connection would remove more than 20
+  scripts at once, it stops and asks in the Review tab instead, so an emptied
+  or replaced folder is caught before anything is removed. A small change
+  (moving or deleting a few scripts) does travel to the other side, so keep a
+  `tether backup` zip of your scripts.
+- **Silent overwrites.** Tether remembers the version both sides last agreed
+  on. If both changed, nothing is replaced: the script waits in the Review tab
+  until you pick a side, and edits made on either side while it waits update
+  that item instead of overwriting the other side.
 
 ## Network mode
 
@@ -90,8 +99,9 @@ key leaked, run `tether pair --reset`.
 
 - Tether has no telemetry and no accounts.
 - `tether update` makes one request to GitHub's public API to look up the
-  latest release. It sends a user agent with your Tether version and nothing
-  else about you.
+  latest release, then downloads that release from GitHub. It sends a user
+  agent with your Tether version and nothing else about you. Every download is
+  checked against the SHA-256 the release publishes before it is installed.
 - Normal log lines don't include script contents or file paths. Error
   tracebacks and `--debug` output can include file paths. Check a log before
   you share it. `tether logs` shows it.

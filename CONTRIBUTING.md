@@ -58,6 +58,17 @@ up in `app/`.
 ## Tests
 
 ```sh
+python tests/run.py
+```
+
+That prints one line per test, grouped by file and class, with the time each
+one took and the full traceback only for what failed. It uses the standard
+library only, and turns colour off when the output is piped or `NO_COLOR` is
+set.
+
+The plain unittest command runs the same tests:
+
+```sh
 python -m unittest discover -s tests -v
 ```
 

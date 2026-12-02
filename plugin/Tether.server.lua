@@ -23,7 +23,6 @@ local MASK = string.rep("•", 12)
 local REQUEST_BUDGET = 400
 local BATCH_FILES = 100
 local BATCH_BYTES = 400000
-local PAGE_FILES = 100
 
 local ACCENT = Color3.fromRGB(99, 102, 241)
 local GREEN = Color3.fromRGB(34, 197, 94)
@@ -102,10 +101,11 @@ if type(accessKey) ~= "string" then
 	accessKey = ""
 end
 
--- The key to send. A key typed into Settings is only used for another
--- computer; this computer always uses the key the installer wrote.
+-- The key to send.  This computer uses the key the installer wrote; another
+-- computer uses the key typed into Settings.  Never send this computer's key
+-- to a remote address, even when the key field is empty.
 local function currentToken()
-	if isRemoteAddress(address) and accessKey ~= "" then
+	if isRemoteAddress(address) then
 		return accessKey
 	end
 	return TETHER_TOKEN
@@ -121,33 +121,130 @@ local serverFound = false
 local problem = nil -- nil, "refused", or "blocked"
 local linkState = nil
 local hasBeenOnline = false
-local needsResync = false
 local lastRetry = 0
 local lastHttpError = nil
-local pendingScheduled = false
 local requestTimes = {}
 local throttleLogged = false
 local batchSupported = true
 local activeTab = "sync"
-local serverInfo = { project = "", folder = "" }
+local serverInfo = { project = "", folder = "", latest = "" }
 
 local connections = {}
 local guiConnections = {}
 local scriptConnections = {}
 local ignoreSource = {}
-local pending = {}
 local pathToScript = {}
 local scriptToPath = {}
+local keyToScript = {}
+local keyToPath = {}
 local createdFromDisk = setmetatable({}, { __mode = "k" })
 
+-- Three-way sync state
+local lastRevision = 0
+local reviewItems = {}
+local bulkDelete = nil
+local skippedScripts = 0
+local skippedNames = {}
+local serverEpoch = nil
+-- Scripts moved out of the synced services: keep their disk files.
+local excludedPaths = {}
+-- Only one comparison may run at a time.
+local reconciling = false
+local loopErrorLogged = false
+local reviewNoticeShown = false
+local lastPortScan = 0
+local pendingWrites = {}
+local pendingRenames = {}
+local pendingDeletes = {}
+local flushScheduled = false
+local movingFromDisk = setmetatable({}, { __mode = "k" })
+local deletingFromDisk = setmetatable({}, { __mode = "k" })
+
 local startSync, stopSync, selectTab
+local applyDiskFile, deleteStudioScript, reconcileAll, resolveConflict, decideBulkDelete
+local renderReview
+
 
 -- Script paths --------------------------------------------------------------
 
--- Replace characters that cannot appear in a file name.
-local function sanitize(name)
-	return (name:gsub("[/\\:*?\"<>|]", "_"))
+-- Name encoding -------------------------------------------------------------
+-- Studio allows names that disks do not: "Foo?", a trailing dot, "CON",
+-- and two names that differ only in case.  A name is turned into a safe,
+-- reversible token so the same folder works on Windows, macOS, and Linux.
+-- The rules here match tether/names.py exactly; tests/test_names.py runs this
+-- block so the two copies cannot drift apart.
+-- @names:begin
+local NAME_UNSAFE = {}
+local NAME_RESERVED = {}
+local NAME_MAX_BYTES = 200
+
+local function initNameSets()
+	for _, char in ipairs({ "/", "\\", ":", "*", "?", '"', "<", ">", "|", "(", ")", "~" }) do
+		NAME_UNSAFE[char] = true
+	end
+	local reserved = { "CON", "PRN", "AUX", "NUL", "CLOCK$", "CONIN$", "CONOUT$" }
+	for number = 1, 9 do
+		table.insert(reserved, "COM" .. number)
+		table.insert(reserved, "LPT" .. number)
+	end
+	for _, word in ipairs(reserved) do
+		NAME_RESERVED[word] = true
+	end
 end
+initNameSets()
+
+local function isReservedName(name)
+	local first = string.match(name, "^([^%.]*)") or name
+	return NAME_RESERVED[string.upper(first)] == true
+end
+
+local function encodeName(name)
+	if type(name) ~= "string" or name == "" then
+		return nil
+	end
+	-- Checked on the original name: "CON.server" is still the CON device.
+	local reserved = isReservedName(name)
+	local body, tail = string.match(name, "^(.-)([ .]*)$")
+	local out = {}
+	for index = 1, #body do
+		local byte = string.byte(body, index)
+		local char = string.char(byte)
+		if byte < 32 or byte == 127 or NAME_UNSAFE[char] then
+			table.insert(out, string.format("~%02X", byte))
+		else
+			table.insert(out, char)
+		end
+	end
+	for index = 1, #tail do
+		table.insert(out, string.format("~%02X", string.byte(tail, index)))
+	end
+	local encoded = table.concat(out)
+	-- "Foo.server" would read as a Script named Foo, so escape that last dot.
+	-- This runs after escaping so the marker itself is not escaped again.
+	if string.sub(encoded, -7) == ".server" or string.sub(encoded, -7) == ".client" then
+		encoded = string.sub(encoded, 1, #encoded - 7) .. "~2E" .. string.sub(encoded, -6)
+	end
+	if reserved then
+		encoded = "~R" .. encoded
+	end
+	if #encoded > NAME_MAX_BYTES then
+		return nil
+	end
+	return encoded
+end
+
+local function decodeName(encoded)
+	if type(encoded) ~= "string" or encoded == "" then
+		return nil
+	end
+	if string.sub(encoded, 1, 2) == "~R" then
+		encoded = string.sub(encoded, 3)
+	end
+	return (string.gsub(encoded, "~(%x%x)", function(hex)
+		return string.char(tonumber(hex, 16))
+	end))
+end
+-- @names:end
 
 local function isScript(instance)
 	return instance:IsA("Script")
@@ -166,33 +263,77 @@ local function getServiceFor(instance)
 	return nil
 end
 
+-- A project written with Rojo's ".luau" files keeps that extension.  The key
+-- is the script instance, so the hint disappears with the script.
+local languageHints = setmetatable({}, { __mode = "k" })
+
 -- File names follow Rojo's convention:
 --   Script -> Name.server.lua, LocalScript -> Name.client.lua, ModuleScript -> Name.lua
 local function extensionFor(script)
+	local language = languageHints[script] or "lua"
 	if script:IsA("LocalScript") then
-		return ".client.lua"
+		return ".client." .. language
 	end
 	if script:IsA("ModuleScript") then
-		return ".lua"
+		return "." .. language
 	end
-	return ".server.lua"
+	return ".server." .. language
 end
 
--- Reads a file name back into a script name and a class.
-local function parseScriptFile(fileName)
-	local stem = string.match(fileName, "^(.+)%.server%.lua$")
+-- Reads a file name back into its stem, class, and language.
+local function scriptFileInfo(fileName)
+	local stem = string.match(fileName, "^(.+)%.server%.luau$")
 	if stem then
-		return stem, "Script"
+		return stem, "Script", "luau"
+	end
+	stem = string.match(fileName, "^(.+)%.server%.lua$")
+	if stem then
+		return stem, "Script", "lua"
+	end
+	stem = string.match(fileName, "^(.+)%.client%.luau$")
+	if stem then
+		return stem, "LocalScript", "luau"
 	end
 	stem = string.match(fileName, "^(.+)%.client%.lua$")
 	if stem then
-		return stem, "LocalScript"
+		return stem, "LocalScript", "lua"
+	end
+	stem = string.match(fileName, "^(.+)%.luau$")
+	if stem then
+		return stem, "ModuleScript", "luau"
 	end
 	stem = string.match(fileName, "^(.+)%.lua$")
 	if stem then
-		return stem, "ModuleScript"
+		return stem, "ModuleScript", "lua"
 	end
-	return nil, nil
+	return nil, nil, nil
+end
+
+-- The same script written as .lua or .luau has one key, so the two spellings
+-- are never treated as two different scripts.
+local function scriptKey(path)
+	if type(path) ~= "string" then
+		return nil
+	end
+	local head, name = string.match(path, "^(.*)/([^/]+)$")
+	if not head then
+		name = path
+		head = ""
+	end
+	local stem, className = scriptFileInfo(name)
+	if not stem then
+		return nil
+	end
+	local kind = "module"
+	if className == "Script" then
+		kind = "server"
+	elseif className == "LocalScript" then
+		kind = "client"
+	end
+	if head == "" then
+		return stem .. "|" .. kind
+	end
+	return head .. "/" .. stem .. "|" .. kind
 end
 
 -- Splits a script's path into its folder part, its name, and its extension,
@@ -203,7 +344,11 @@ local function buildPathParts(script)
 		return nil
 	end
 
-	local segments = { sanitize(service.Name) }
+	local serviceName = encodeName(service.Name)
+	if not serviceName then
+		return nil
+	end
+	local segments = { serviceName }
 
 	local chain = {}
 	local node = script.Parent
@@ -213,7 +358,10 @@ local function buildPathParts(script)
 	end
 
 	for _, ancestor in ipairs(chain) do
-		local name = sanitize(ancestor.Name)
+		local name = encodeName(ancestor.Name)
+		if not name then
+			return nil
+		end
 		-- GUI ancestors get a "Name (ClassName)" folder; other objects do not.
 		if ancestor:IsA("GuiObject") or ancestor:IsA("LayerCollector") then
 			name = name .. " (" .. ancestor.ClassName .. ")"
@@ -221,12 +369,25 @@ local function buildPathParts(script)
 		table.insert(segments, name)
 	end
 
-	return table.concat(segments, "/") .. "/", sanitize(script.Name), extensionFor(script)
+	local stem = encodeName(script.Name)
+	if not stem then
+		return nil
+	end
+	return table.concat(segments, "/") .. "/", stem, extensionFor(script)
 end
 
+-- Rebuilds every mapping.  A script whose name cannot be encoded is counted
+-- in "skipped" so the caller can warn instead of silently losing it.
 local function refreshMapping()
 	local newPathToScript = {}
 	local newScriptToPath = {}
+	local newKeyToScript = {}
+	local newKeyToPath = {}
+	local skipped = 0
+	local skippedNames = {}
+	-- Case-insensitive names would merge on Windows and macOS, so the later
+	-- one is suffixed just like an exact duplicate.
+	local usedCase = {}
 
 	for _, serviceName in ipairs(SERVICES) do
 		local service = game:FindService(serviceName)
@@ -237,14 +398,26 @@ local function refreshMapping()
 					if folder then
 						local path = folder .. stem .. extension
 						local suffix = 2
-						while newPathToScript[path] do
+						while newPathToScript[path] or usedCase[string.lower(path)] do
 							-- The number goes before the extension, so the
 							-- kind of script is still clear from the name.
 							path = folder .. stem .. "_" .. suffix .. extension
 							suffix += 1
 						end
+						usedCase[string.lower(path)] = true
 						newPathToScript[path] = instance
 						newScriptToPath[instance] = path
+						local key = scriptKey(path)
+						if key and not newKeyToScript[key] then
+							newKeyToScript[key] = instance
+							newKeyToPath[key] = path
+						end
+					else
+						skipped += 1
+						local ok, name = pcall(function()
+							return instance:GetFullName()
+						end)
+						table.insert(skippedNames, ok and name or instance.Name)
 					end
 				end
 			end
@@ -253,6 +426,32 @@ local function refreshMapping()
 
 	pathToScript = newPathToScript
 	scriptToPath = newScriptToPath
+	keyToScript = newKeyToScript
+	keyToPath = newKeyToPath
+	return skipped, skippedNames
+end
+
+-- Finds the Studio script that a server path refers to, even when its file
+-- uses the other extension (".luau" on disk, ".lua" in Studio).
+local function findScriptByPath(path)
+	local target = pathToScript[path]
+	if target and target.Parent then
+		return target
+	end
+	local key = scriptKey(path)
+	if not key then
+		return nil
+	end
+	local known = keyToScript[key]
+	if known and known.Parent then
+		return known
+	end
+	for script, mapped in pairs(scriptToPath) do
+		if script.Parent and scriptKey(mapped) == key then
+			return script
+		end
+	end
+	return nil
 end
 
 -- Theme and widgets ---------------------------------------------------------
@@ -641,18 +840,20 @@ local function buildUi()
 
 		local specs = {
 			{ "sync", "Sync" },
+			{ "review", "Review" },
 			{ "activity", "Activity" },
 			{ "settings", "Settings" },
 		}
+		local tabCount = #specs
 		for index, spec in ipairs(specs) do
 			local button = Instance.new("TextButton")
 			button.BackgroundTransparency = 1
 			button.BorderSizePixel = 0
 			button.AutoButtonColor = false
-			button.Size = UDim2.new(1 / 3, 0, 1, 0)
-			button.Position = UDim2.new((index - 1) / 3, 0, 0, 0)
+			button.Size = UDim2.new(1 / tabCount, 0, 1, 0)
+			button.Position = UDim2.new((index - 1) / tabCount, 0, 0, 0)
 			button.Font = Enum.Font.BuilderSansMedium
-			button.TextSize = 13
+			button.TextSize = 12
 			button.Text = spec[2]
 			button.Parent = tabBar
 
@@ -872,6 +1073,50 @@ local function buildUi()
 		ui.emptyLabel = empty
 	end
 
+	-- Review page: changes Tether will not make without a decision
+	do
+		local page = newPage("review")
+
+		local title = makeLabel(page, "Review", 16, Enum.Font.BuilderSansBold, "text")
+		title.Position = UDim2.fromOffset(PAD, 4)
+		title.Size = UDim2.new(1, -PAD * 2, 0, 24)
+
+		local subtitle = makeLabel(
+			page,
+			"Tether won't overwrite either side until you choose.",
+			12,
+			nil,
+			"dim"
+		)
+		subtitle.Position = UDim2.fromOffset(PAD, 28)
+		subtitle.Size = UDim2.new(1, -PAD * 2, 0, 18)
+		subtitle.TextTruncate = Enum.TextTruncate.AtEnd
+
+		local scroll = Instance.new("ScrollingFrame")
+		scroll.Name = "List"
+		scroll.BackgroundTransparency = 1
+		scroll.BorderSizePixel = 0
+		scroll.Position = UDim2.fromOffset(0, 52)
+		scroll.Size = UDim2.new(1, 0, 1, -52)
+		scroll.ScrollBarThickness = 4
+		scroll.CanvasSize = UDim2.new()
+		scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+		scroll.ScrollingDirection = Enum.ScrollingDirection.Y
+		scroll.Parent = page
+		addTheme(scroll, "ScrollBarImageColor3", "dim")
+		padding(scroll, 0, PAD, 8, PAD)
+		listLayout(scroll, Enum.FillDirection.Vertical, 8)
+
+		local empty = makeLabel(page, "Nothing needs your attention.", 13, nil, "dim")
+		empty.Position = UDim2.fromOffset(0, 52)
+		empty.Size = UDim2.new(1, 0, 1, -52)
+		empty.TextXAlignment = Enum.TextXAlignment.Center
+		empty.TextWrapped = true
+
+		ui.reviewScroll = scroll
+		ui.reviewEmpty = empty
+	end
+
 	-- Settings page: address, key, toggles, project
 	do
 		local page = newPage("settings")
@@ -1006,6 +1251,20 @@ local function buildUi()
 		projectNote.TextYAlignment = Enum.TextYAlignment.Top
 		projectNote.LayoutOrder = 2
 
+		-- Update notice (shown when the server finds a newer release)
+		local updateBlock = Instance.new("Frame")
+		updateBlock.BackgroundTransparency = 1
+		updateBlock.Size = UDim2.new(1, 0, 0, 0)
+		updateBlock.AutomaticSize = Enum.AutomaticSize.Y
+		updateBlock.LayoutOrder = 7
+		updateBlock.Visible = false
+		updateBlock.Parent = column
+
+		local updateLabel = makeLabel(updateBlock, "", 12, nil, "amber")
+		updateLabel.Size = UDim2.new(1, 0, 0, 0)
+		updateLabel.AutomaticSize = Enum.AutomaticSize.Y
+		updateLabel.TextWrapped = true
+
 		ui.addressBox = addressBox
 		ui.addressStroke = addressStroke
 		ui.resetButton = resetButton
@@ -1015,6 +1274,8 @@ local function buildUi()
 		ui.projectBlock = projectBlock
 		ui.projectName = projectName
 		ui.projectFolder = projectFolder
+		ui.updateBlock = updateBlock
+		ui.updateLabel = updateLabel
 	end
 
 	-- Toast: bottom-right prompt shown when a server is found
@@ -1313,6 +1574,125 @@ local function clearLog()
 	ui.logScroll.CanvasPosition = Vector2.zero
 end
 
+-- Review page ---------------------------------------------------------------
+-- Conflicts and large deletions wait here until the user picks a side.
+
+local function reviewCount()
+	return #reviewItems + (bulkDelete and 1 or 0)
+end
+
+function renderReview()
+	local scroll = ui.reviewScroll
+	if not scroll then
+		return
+	end
+	for _, child in ipairs(scroll:GetChildren()) do
+		if child:IsA("GuiObject") then
+			child:Destroy()
+		end
+	end
+
+	ui.reviewEmpty.Visible = reviewCount() == 0
+	ui.reviewEmpty.Text = "Nothing needs your attention."
+
+	local order = 1
+
+	if bulkDelete then
+		local card = makeCard(scroll)
+		card.Size = UDim2.new(1, 0, 0, 0)
+		card.AutomaticSize = Enum.AutomaticSize.Y
+		card.LayoutOrder = order
+		order += 1
+		padding(card, 12, 12, 12, 12)
+		listLayout(card, Enum.FillDirection.Vertical, 6)
+
+		local title = makeLabel(card, "Delete a lot of files?", 14, Enum.Font.BuilderSansBold, "text")
+		title.Size = UDim2.new(1, 0, 0, 20)
+		title.LayoutOrder = 1
+
+		local diskCount = type(bulkDelete.disk) == "table" and #bulkDelete.disk or 0
+		local studioCount = type(bulkDelete.studio) == "table" and #bulkDelete.studio or 0
+		local body = makeLabel(
+			card,
+			string.format(
+				"This would delete %d file(s) on disk and %d script(s) in Studio.",
+				diskCount,
+				studioCount
+			),
+			12,
+			nil,
+			"sub"
+		)
+		body.Size = UDim2.new(1, 0, 0, 0)
+		body.AutomaticSize = Enum.AutomaticSize.Y
+		body.TextWrapped = true
+		body.TextYAlignment = Enum.TextYAlignment.Top
+		body.LayoutOrder = 2
+
+		local row = Instance.new("Frame")
+		row.BackgroundTransparency = 1
+		row.Size = UDim2.new(1, 0, 0, 32)
+		row.LayoutOrder = 3
+		row.Parent = card
+		listLayout(row, Enum.FillDirection.Horizontal, 8)
+
+		local keep = makeButton(row, "Keep both", "secondary", 13)
+		keep.Size = UDim2.new(0.5, -4, 1, 0)
+		keep.LayoutOrder = 1
+		keep.MouseButton1Click:Connect(function()
+			decideBulkDelete(false)
+		end)
+
+		local remove = makeButton(row, "Delete", "primary", 13)
+		remove.Size = UDim2.new(0.5, -4, 1, 0)
+		remove.LayoutOrder = 2
+		remove.MouseButton1Click:Connect(function()
+			decideBulkDelete(true)
+		end)
+	end
+
+	for _, item in ipairs(reviewItems) do
+		local card = makeCard(scroll)
+		card.Size = UDim2.new(1, 0, 0, 0)
+		card.AutomaticSize = Enum.AutomaticSize.Y
+		card.LayoutOrder = order
+		order += 1
+		padding(card, 12, 12, 12, 12)
+		listLayout(card, Enum.FillDirection.Vertical, 6)
+
+		local name = item.diskPath or item.studioPath or item.path or "A script"
+		local title = makeLabel(card, name, 13, Enum.Font.BuilderSansBold, "text")
+		title.Size = UDim2.new(1, 0, 0, 20)
+		title.TextTruncate = Enum.TextTruncate.AtEnd
+		title.LayoutOrder = 1
+
+		local note = makeLabel(card, "Both sides changed since the last sync.", 12, nil, "dim")
+		note.Size = UDim2.new(1, 0, 0, 16)
+		note.LayoutOrder = 2
+
+		local row = Instance.new("Frame")
+		row.BackgroundTransparency = 1
+		row.Size = UDim2.new(1, 0, 0, 32)
+		row.LayoutOrder = 3
+		row.Parent = card
+		listLayout(row, Enum.FillDirection.Horizontal, 8)
+
+		local studioButton = makeButton(row, "Keep Studio", "secondary", 13)
+		studioButton.Size = UDim2.new(0.5, -4, 1, 0)
+		studioButton.LayoutOrder = 1
+		studioButton.MouseButton1Click:Connect(function()
+			resolveConflict(item.path, "studio")
+		end)
+
+		local diskButton = makeButton(row, "Keep disk", "secondary", 13)
+		diskButton.Size = UDim2.new(0.5, -4, 1, 0)
+		diskButton.LayoutOrder = 2
+		diskButton.MouseButton1Click:Connect(function()
+			resolveConflict(item.path, "disk")
+		end)
+	end
+end
+
 local function updateGui()
 	if not widget.Enabled then
 		return
@@ -1362,8 +1742,25 @@ local function updateGui()
 	ui.projectName.Text = serverInfo.project
 	ui.projectFolder.Text = serverInfo.folder
 
+	local latest = serverInfo.latest
+	local updateVisible = latest ~= "" and latest ~= TETHER_VERSION
+	ui.updateBlock.Visible = updateVisible
+	if updateVisible then
+		ui.updateLabel.Text = "Update available: v" .. latest .. " (run: tether update)"
+	end
+
 	ui.resetButton.Visible = address ~= DEFAULT_ADDRESS
 	ui.keyBlock.Visible = isRemoteAddress(address)
+
+	-- The Review tab shows how many decisions are waiting.
+	local reviewTab = tabButtons.review
+	if reviewTab then
+		local waiting = reviewCount()
+		reviewTab.button.Text = waiting > 0 and ("Review (" .. waiting .. ")") or "Review"
+		if activeTab ~= "review" then
+			reviewTab.button.TextColor3 = waiting > 0 and palette.amber or palette.dim
+		end
+	end
 end
 
 function selectTab(name)
@@ -1555,7 +1952,7 @@ end
 
 -- Remembers the project name and folder the server reports (if it does).
 local function storeInfo(health)
-	local project, folder = "", ""
+	local project, folder, latest = "", "", ""
 	if type(health) == "table" then
 		if type(health.project) == "string" then
 			project = health.project
@@ -1563,9 +1960,13 @@ local function storeInfo(health)
 		if type(health.folder) == "string" then
 			folder = health.folder
 		end
+		if type(health.latest) == "string" then
+			latest = health.latest
+		end
 	end
 	serverInfo.project = project
 	serverInfo.folder = folder
+	serverInfo.latest = latest
 end
 
 local function refreshInfo()
@@ -1593,12 +1994,12 @@ local function setLink(state)
 		hasBeenOnline = true
 		hideToast()
 		task.spawn(refreshInfo)
+		-- Everything is compared again after a gap; changes may have happened
+		-- on both sides while the server was away.
+		initialized = false
 	else
 		serverDown = true
 		storeInfo(nil)
-		if initialized then
-			needsResync = true
-		end
 		if state == "refused" then
 			problem = "refused"
 			addLog("error", "Couldn't connect")
@@ -1641,164 +2042,81 @@ end
 -- Syncing scripts -----------------------------------------------------------
 
 local connectScript
-local queueSend
 local createFromPath
 local applyContent
+local scheduleFlush
+local queueSend
+local renameStudioScript
 
-function connectScript(script)
-	if scriptConnections[script] then
-		return
-	end
-
-	local changed = script.Changed:Connect(function(property)
-		if property == "Source" then
-			if not syncing then
-				return
-			end
-			local applied = ignoreSource[script]
-			if applied ~= nil then
-				if script.Source == applied then
-					ignoreSource[script] = nil
-					return
-				end
-				ignoreSource[script] = nil
-			end
-			queueSend(script)
-		elseif property == "Name" or property == "Parent" then
-			if syncing then
-				refreshMapping()
-			end
-		end
-	end)
-
-	local destroying = script.Destroying:Connect(function()
-		local pair = scriptConnections[script]
-		if pair then
-			if pair.changed then
-				pair.changed:Disconnect()
-			end
-			if pair.destroying then
-				pair.destroying:Disconnect()
-			end
-		end
-		scriptConnections[script] = nil
-		scriptToPath[script] = nil
-		pending[script] = nil
-		for path, value in pairs(pathToScript) do
-			if value == script then
-				pathToScript[path] = nil
-			end
-		end
-	end)
-
-	scriptConnections[script] = {
-		changed = changed,
-		destroying = destroying,
-	}
-end
-
--- Sends scripts in a few large requests instead of one request each.
-local function sendItems(items)
-	if batchSupported then
-		local result, err, status = request("POST", "/studio-changes", { files = items })
-		if result then
-			return true
-		end
-		if status ~= 404 then
-			handleRequestError(err, status)
-			return false
-		end
-		batchSupported = false -- an older server: fall back to one at a time
-	end
-	for _, item in ipairs(items) do
-		local result, err, status = request("POST", "/studio-change", item)
-		if not result then
-			handleRequestError(err, status)
-			return false
-		end
-	end
-	return true
-end
-
-local function sendScripts(list)
-	local items, bytes, sent = {}, 0, 0
-	for _, script in ipairs(list) do
-		local path = scriptToPath[script]
-		if path and script.Parent then
-			local source = script.Source
-			if #items >= BATCH_FILES or (#items > 0 and bytes + #source > BATCH_BYTES) then
-				if not sendItems(items) then
-					return false, sent
-				end
-				sent += #items
-				items, bytes = {}, 0
-			end
-			table.insert(items, { path = path, content = source })
-			bytes += #source
-		end
-	end
-	if #items > 0 then
-		if not sendItems(items) then
-			return false, sent
-		end
-		sent += #items
-	end
-	return true, sent
-end
-
-function queueSend(script)
-	pending[script] = true
-	if pendingScheduled then
-		return
-	end
-	pendingScheduled = true
-
-	-- Wait 0.5 seconds so a burst of typing becomes one send.
-	task.delay(0.5, function()
-		pendingScheduled = false
-		if not syncing then
-			pending = {}
-			return
-		end
-		local batch = pending
-		pending = {}
-
-		local list = {}
-		local refreshed = false
-		for item in pairs(batch) do
-			if item.Parent then
-				if not scriptToPath[item] and not refreshed then
-					refreshMapping()
-					refreshed = true
-				end
-				table.insert(list, item)
-			end
-		end
-		if #list == 0 then
-			return
-		end
-
-		local ok, sent = sendScripts(list)
-		if ok then
-			markOnline()
-			if sent == 1 then
-				addLog("sent", "Sent", scriptToPath[list[1]])
-			elseif sent > 1 then
-				addLog("sent", "Sent", sent .. " scripts")
-			end
-		end
-	end)
-end
-
-function applyContent(script, content)
-	-- Cancel any queued Studio -> disk send for this script; disk just won.
-	pending[script] = nil
-	if script.Source == content then
+-- Tries the next few ports when the server moved because its usual one was
+-- busy.  A running plugin keeps the old address, so this is what lets it find
+-- the server again without restarting Studio.
+local function tryNearbyPorts()
+	if isRemoteAddress(address) then
 		return false
 	end
-	ignoreSource[script] = content
-	script.Source = content
-	return true
+	local host, portText = string.match(address, "^(.-):(%d+)$")
+	local port = tonumber(portText)
+	if not host or not port then
+		return false
+	end
+	-- Looking is cheap but not free: Studio counts every request.  Once every
+	-- half minute is often enough to catch a server that changed port.
+	local now = os.time()
+	if now - lastPortScan < 30 then
+		return false
+	end
+	lastPortScan = now
+
+	local original = baseUrl
+	for offset = 1, 10 do
+		local candidate = port + offset
+		if candidate > 65535 then
+			break
+		end
+		baseUrl = "http://" .. host .. ":" .. candidate
+		local health = request("GET", "/health")
+		if type(health) == "table" and health.authorized == true then
+			address = host .. ":" .. candidate
+			plugin:SetSetting("TetherAddress", address)
+			ui.addressBox.Text = address
+			baseUrl = "http://" .. address
+			addLog("info", "Tether moved to port " .. candidate)
+			updateGui()
+			return true
+		end
+	end
+	baseUrl = original
+	return false
+end
+
+local function reportFailure(errors, what)
+	if type(errors) ~= "table" then
+		return
+	end
+	local shown = 0
+	for _, item in ipairs(errors) do
+		if type(item) == "table" then
+			local detail = tostring(item.path or "")
+			if item.error then
+				detail = detail .. ": " .. tostring(item.error)
+			end
+			addLog("error", what or "Couldn't sync a script", detail)
+			shown += 1
+			if shown >= 3 then
+				return
+			end
+		end
+	end
+end
+
+local function findChild(parent, name, className)
+	for _, child in ipairs(parent:GetChildren()) do
+		if child.Name == name and (not className or child.ClassName == className) then
+			return child
+		end
+	end
+	return nil
 end
 
 local function splitPath(path)
@@ -1809,15 +2127,70 @@ local function splitPath(path)
 	return parts
 end
 
--- Finds a script by name and class, so a Script and a ModuleScript with the
--- same name can sit side by side.
-local function findScript(parent, name, className)
-	for _, child in ipairs(parent:GetChildren()) do
-		if child.Name == name and child.ClassName == className then
-			return child
-		end
+-- Notes which extension a script's file uses, so a project written with
+-- ".luau" files keeps that spelling when Studio saves it.
+local function noteLanguage(script, path)
+	if not script or type(path) ~= "string" then
+		return
 	end
-	return nil
+	local _, _, language = scriptFileInfo(path)
+	if language then
+		languageHints[script] = language
+	end
+end
+
+function applyContent(script, content)
+	-- Disk just won, so cancel any queued Studio -> disk send for this script.
+	pendingWrites[script] = nil
+	if script.Source == content then
+		return false
+	end
+	ignoreSource[script] = content
+	local ok = pcall(function()
+		script.Source = content
+	end)
+	if not ok then
+		ignoreSource[script] = nil
+		return false
+	end
+	return true
+end
+
+-- Walks the folders in a path and returns the object the script belongs in.
+-- GUI folders ("Menu (ScreenGui)") are made with the class in the name.
+local function ensureContainer(path)
+	local segments = splitPath(path)
+	if #segments < 2 then
+		return nil
+	end
+	local service = game:FindService(segments[1])
+	if not service then
+		return nil
+	end
+	local current = service
+	for index = 2, #segments - 1 do
+		local segment = segments[index]
+		local encoded, className = string.match(segment, "^(.-) %(([%w_]+)%)$")
+		if not encoded then
+			encoded = segment
+		end
+		local name = decodeName(encoded)
+		if not name then
+			return nil
+		end
+		local child = findChild(current, name, className)
+		if not child then
+			local ok, instance = pcall(Instance.new, className or "Folder")
+			if not ok then
+				return nil
+			end
+			instance.Name = name
+			instance.Parent = current
+			child = instance
+		end
+		current = child
+	end
+	return current
 end
 
 function createFromPath(path, content)
@@ -1838,40 +2211,42 @@ function createFromPath(path, content)
 	local current = service
 	for index = 2, #segments - 1 do
 		local segment = segments[index]
-		local name, className = string.match(segment, "^(.-) %(([%w_]+)%)$")
-
-		if className and name ~= "" then
-			local child = current:FindFirstChild(name)
-			if not child then
-				local ok, instance = pcall(Instance.new, className)
-				if not ok then
-					return nil
-				end
-				instance.Name = name
-				instance.Parent = current
-				child = instance
-			end
-			current = child
-		else
-			local child = current:FindFirstChild(segment)
-			if not child then
-				child = Instance.new("Folder")
-				child.Name = segment
-				child.Parent = current
-			end
-			current = child
+		local encoded, className = string.match(segment, "^(.-) %(([%w_]+)%)$")
+		if not encoded then
+			encoded = segment
 		end
+		local name = decodeName(encoded)
+		if not name then
+			return nil
+		end
+		local child = findChild(current, name, className)
+		if not child then
+			local ok, instance = pcall(Instance.new, className or "Folder")
+			if not ok then
+				return nil
+			end
+			instance.Name = name
+			instance.Parent = current
+			child = instance
+		end
+		current = child
 	end
 
 	-- The file name says what kind of script this is.
-	local scriptName, className = parseScriptFile(segments[#segments])
+	local stem, className, language = scriptFileInfo(segments[#segments])
+	if not stem then
+		return nil
+	end
+	local scriptName = decodeName(stem)
 	if not scriptName then
 		return nil
 	end
 
-	local existing = findScript(current, scriptName, className)
-	if existing then
+	local existing = findChild(current, scriptName, className)
+	if existing and isScript(existing) then
+		noteLanguage(existing, path)
 		applyContent(existing, content)
+		refreshMapping()
 		return existing
 	end
 
@@ -1882,20 +2257,398 @@ function createFromPath(path, content)
 
 	-- Marked before parenting so the "script added" handler won't send it back.
 	createdFromDisk[newScript] = true
+	languageHints[newScript] = language
 	local setOk = pcall(function()
 		newScript.Name = scriptName
 		newScript.Source = content
 		newScript.Parent = current
 	end)
+	createdFromDisk[newScript] = nil
 	if not setOk then
-		createdFromDisk[newScript] = nil
 		return nil
 	end
 
 	connectScript(newScript)
 	pathToScript[path] = newScript
 	scriptToPath[newScript] = path
+	local key = scriptKey(path)
+	if key then
+		keyToScript[key] = newScript
+		keyToPath[key] = path
+	end
 	return newScript
+end
+
+-- Applies a disk -> Studio change.  The script is found by its logical key,
+-- so ".lua" and ".luau" are never mistaken for two scripts.
+function applyDiskFile(path, content)
+	local script = findScriptByPath(path)
+	if script then
+		noteLanguage(script, path)
+		local changed = applyContent(script, content)
+		refreshMapping()
+		return script, changed
+	end
+	return createFromPath(path, content), true
+end
+
+function deleteStudioScript(path)
+	local script = findScriptByPath(path)
+	if not script then
+		return false
+	end
+	deletingFromDisk[script] = true
+	pendingWrites[script] = nil
+	pendingRenames[script] = nil
+	local ok = pcall(function()
+		script:Destroy()
+	end)
+	deletingFromDisk[script] = nil
+	refreshMapping()
+	return ok
+end
+
+-- Moves a Studio script to a new path without losing its identity.
+function renameStudioScript(fromPath, toPath, content)
+	local script = findScriptByPath(fromPath)
+	if not script then
+		if type(content) == "string" then
+			return createFromPath(toPath, content)
+		end
+		return nil
+	end
+	local segments = splitPath(toPath)
+	if #segments < 2 then
+		return nil
+	end
+	local stem = segments[#segments]
+	-- The class stays as it is: the kind of script is part of the key, so a
+	-- file that changes from ".lua" to ".server.lua" is a different script,
+	-- not a rename of this one.
+	local encodedStem = scriptFileInfo(stem)
+	local name = decodeName(encodedStem)
+	local parent = ensureContainer(toPath)
+	if not name or not parent then
+		return nil
+	end
+
+	movingFromDisk[script] = true
+	pendingRenames[script] = nil
+	local ok = pcall(function()
+		script.Name = name
+		script.Parent = parent
+	end)
+	movingFromDisk[script] = nil
+	if not ok then
+		return nil
+	end
+	noteLanguage(script, toPath)
+	if type(content) == "string" then
+		applyContent(script, content)
+	end
+	refreshMapping()
+	return script
+end
+
+function connectScript(script)
+	if scriptConnections[script] then
+		return
+	end
+
+	local changed = script.Changed:Connect(function(property)
+		if not syncing then
+			return
+		end
+		if property == "Source" then
+			local applied = ignoreSource[script]
+			if applied ~= nil then
+				if script.Source == applied then
+					ignoreSource[script] = nil
+					return
+				end
+				ignoreSource[script] = nil
+			end
+			queueSend(script)
+		elseif property == "Name" or property == "Parent" then
+			if movingFromDisk[script] then
+				return
+			end
+			local before = scriptToPath[script]
+			refreshMapping()
+			if before then
+				local after = scriptToPath[script]
+				if after and after ~= before then
+					if not pendingRenames[script] then
+						pendingRenames[script] = before
+					end
+					scheduleFlush()
+				elseif not after then
+					-- Moved outside the synced services (or renamed to a name
+					-- Tether can't encode).  Keep the disk file instead of
+					-- treating the move as a deletion.
+					excludedPaths[before] = true
+					initialized = false
+					addLog(
+						"info",
+						"Left on disk",
+						before .. " (moved outside the synced services)"
+					)
+				end
+			end
+		end
+	end)
+
+	local destroying = script.Destroying:Connect(function()
+		local pair = scriptConnections[script]
+		if pair then
+			if pair.changed then
+				pair.changed:Disconnect()
+			end
+			if pair.destroying then
+				pair.destroying:Disconnect()
+			end
+		end
+		local path = scriptToPath[script]
+		if syncing and path and not deletingFromDisk[script] then
+			pendingDeletes[path] = true
+			scheduleFlush()
+		end
+		scriptConnections[script] = nil
+		scriptToPath[script] = nil
+		pendingWrites[script] = nil
+		pendingRenames[script] = nil
+		for knownPath, value in pairs(pathToScript) do
+			if value == script then
+				pathToScript[knownPath] = nil
+			end
+		end
+		for key, value in pairs(keyToScript) do
+			if value == script then
+				keyToScript[key] = nil
+				keyToPath[key] = nil
+			end
+		end
+	end)
+
+	scriptConnections[script] = {
+		changed = changed,
+		destroying = destroying,
+	}
+end
+
+-- Sends scripts in a few large requests instead of one request each.
+local function sendItems(items)
+	if batchSupported then
+		local result, err, status = request("POST", "/studio-changes", { files = items })
+		if result then
+			return true, result
+		end
+		if status ~= 404 then
+			handleRequestError(err, status)
+			return false
+		end
+		batchSupported = false -- an older server: fall back to one at a time
+	end
+	for _, item in ipairs(items) do
+		local result, err, status = request("POST", "/studio-change", item)
+		if not result then
+			handleRequestError(err, status)
+			return false
+		end
+	end
+	return true
+end
+
+local function noteRoutes(result)
+	if type(result) ~= "table" or type(result.routes) ~= "table" then
+		return
+	end
+	local changed = false
+	for _, route in ipairs(result.routes) do
+		if type(route) == "table" and type(route.from) == "string" and type(route.to) == "string" then
+			local script = findScriptByPath(route.from)
+			if script then
+				noteLanguage(script, route.to)
+				changed = true
+			end
+		end
+	end
+	if changed then
+		refreshMapping()
+	end
+end
+
+local function sendScripts(list)
+	local items, bytes, sent = {}, 0, 0
+	for _, script in ipairs(list) do
+		local path = scriptToPath[script]
+		if path and script.Parent then
+			local ok, source = pcall(function()
+				return script.Source
+			end)
+			if not ok then
+				addLog("error", "Couldn't read a script", tostring(script:GetFullName()))
+			else
+				if #items >= BATCH_FILES or (#items > 0 and bytes + #source > BATCH_BYTES) then
+					local done, result = sendItems(items)
+					if not done then
+						return false, sent
+					end
+					noteRoutes(result)
+					reportFailure(type(result) == "table" and result.errors or nil, "Couldn't save a script")
+					sent += #items
+					items, bytes = {}, 0
+				end
+				table.insert(items, { path = path, content = source })
+				bytes += #source
+			end
+		end
+	end
+	if #items > 0 then
+		local done, result = sendItems(items)
+		if not done then
+			return false, sent
+		end
+		noteRoutes(result)
+		reportFailure(type(result) == "table" and result.errors or nil, "Couldn't save a script")
+		sent += #items
+	end
+	return true, sent
+end
+
+local function flushChanges()
+	refreshMapping()
+
+	-- Deletes go first, so a new script may reuse an old name.
+	local deletes = {}
+	for path in pairs(pendingDeletes) do
+		table.insert(deletes, path)
+	end
+	if #deletes > 0 then
+		local result, err, status = request("POST", "/studio-deletes", { paths = deletes })
+		if not result then
+			if status ~= 404 then
+				handleRequestError(err, status)
+				-- Keep the deletes queued and compare everything again.
+				initialized = false
+			else
+				for _, path in ipairs(deletes) do
+					pendingDeletes[path] = nil
+				end
+			end
+		else
+			for _, path in ipairs(deletes) do
+				pendingDeletes[path] = nil
+			end
+			reportFailure(result.errors, "Couldn't remove a file")
+			if tonumber(result.deleted) and tonumber(result.deleted) > 0 then
+				addLog("sent", "Removed", result.deleted == 1 and deletes[1] or (result.deleted .. " files"))
+			end
+		end
+	end
+
+	-- Renames, so the following writes go to the new name.
+	local renames = {}
+	local failedScripts = {}
+	for script, before in pairs(pendingRenames) do
+		local after = scriptToPath[script]
+		if script.Parent and after and after ~= before then
+			table.insert(renames, { from = before, to = after })
+		elseif before and not script.Parent then
+			pendingDeletes[before] = true
+		end
+	end
+	pendingRenames = {}
+	if #renames > 0 then
+		local index = 1
+		while index <= #renames do
+			local chunk = {}
+			for position = index, math.min(index + 399, #renames) do
+				table.insert(chunk, renames[position])
+			end
+			local result, err, status = request("POST", "/studio-renames", { renames = chunk })
+			if not result then
+				if status ~= 404 then
+					handleRequestError(err, status)
+					-- The rename is still visible in Studio; compare again.
+					initialized = false
+				end
+				break
+			end
+			if type(result.errors) == "table" then
+				reportFailure(result.errors, "Couldn't rename a file")
+				for _, item in ipairs(result.errors) do
+					if type(item) == "table" and type(item.path) == "string" then
+						failedScripts[item.path] = true
+					end
+				end
+			end
+			index += 400
+		end
+	end
+
+	-- Writes last, with the new names.
+	local list = {}
+	for script in pairs(pendingWrites) do
+		if script.Parent and scriptToPath[script] then
+			local path = scriptToPath[script]
+			local failed = false
+			for from in pairs(failedScripts) do
+				if scriptKey(from) == scriptKey(path) then
+					failed = true
+					break
+				end
+			end
+			if not failed then
+				table.insert(list, script)
+			end
+		end
+	end
+	pendingWrites = {}
+	if #list > 0 then
+		local ok, sent = sendScripts(list)
+		if ok then
+			markOnline()
+			if sent == 1 then
+				addLog("sent", "Sent", scriptToPath[list[1]])
+			elseif sent > 1 then
+				addLog("sent", "Sent", sent .. " scripts")
+			end
+		else
+			-- The source is still in Studio; compare everything again so the
+			-- edit is not left waiting for a retry that never comes.
+			initialized = false
+		end
+	end
+
+	-- A delete that was queued by a failed rename goes out now.
+	if next(pendingDeletes) ~= nil then
+		scheduleFlush()
+	end
+end
+
+function scheduleFlush()
+	if flushScheduled then
+		return
+	end
+	flushScheduled = true
+	-- Wait 0.5 seconds so a burst of typing becomes one send.
+	task.delay(0.5, function()
+		flushScheduled = false
+		if not syncing then
+			pendingWrites, pendingRenames, pendingDeletes = {}, {}, {}
+			return
+		end
+		local ok, err = pcall(flushChanges)
+		if not ok then
+			addLog("error", "Couldn't send a change", tostring(err))
+		end
+	end)
+end
+
+function queueSend(script)
+	pendingWrites[script] = true
+	scheduleFlush()
 end
 
 local function connectExistingScripts()
@@ -1920,7 +2673,7 @@ local function connectServices()
 					return
 				end
 				connectScript(instance)
-				if createdFromDisk[instance] then
+				if createdFromDisk[instance] or movingFromDisk[instance] then
 					createdFromDisk[instance] = nil
 					return
 				end
@@ -1930,180 +2683,364 @@ local function connectServices()
 	end
 end
 
-local function sendAll()
-	refreshMapping()
-	local list = {}
-	for script in pairs(scriptToPath) do
+-- Every script in Studio that Tether can see, as {path, content, script}.
+local function collectStudioFiles()
+	skippedScripts, skippedNames = refreshMapping()
+	local files = {}
+	for script, path in pairs(scriptToPath) do
 		if script.Parent then
-			table.insert(list, script)
-		end
-	end
-
-	local ok, sent = sendScripts(list)
-	if not ok then
-		return false
-	end
-
-	markOnline()
-	if sent > 0 then
-		addLog("sent", "Sent", sent .. (sent == 1 and " script" or " scripts"))
-	end
-	return true
-end
-
--- A plain .lua file from an earlier version of Tether, for a Script or a
--- LocalScript that Studio already has under the new name. Returns the new
--- path, but only when the code is identical so no edit is ever lost.
-local function legacyNameFor(path, content)
-	if string.match(path, "%.server%.lua$") or string.match(path, "%.client%.lua$") then
-		return nil
-	end
-	local stem = string.match(path, "^(.+)%.lua$")
-	if not stem then
-		return nil
-	end
-	for _, extension in ipairs({ ".server.lua", ".client.lua" }) do
-		local candidate = stem .. extension
-		local script = pathToScript[candidate]
-		if script and script.Source == content then
-			return candidate
-		end
-	end
-	return nil
-end
-
-local function sendRenames(renames)
-	local renamed = 0
-	local index = 1
-	while index <= #renames do
-		local chunk = {}
-		for position = index, math.min(index + 399, #renames) do
-			table.insert(chunk, renames[position])
-		end
-		local result, err, status = request("POST", "/studio-renames", { renames = chunk })
-		if not result then
-			if status ~= 404 then -- 404: an older server that can't rename
-				handleRequestError(err, status)
+			local ok, source = pcall(function()
+				return script.Source
+			end)
+			if ok and type(source) == "string" then
+				table.insert(files, { path = path, content = source })
 			end
-			return renamed
 		end
-		renamed += tonumber(result.renamed) or 0
-		index += 400
 	end
-	return renamed
+	table.sort(files, function(left, right)
+		return left.path < right.path
+	end)
+	return files
 end
 
-local function pullMissing()
-	refreshMapping()
+local function applyPlan(plan)
+	if type(plan) ~= "table" then
+		return
+	end
 
-	local created, offset = 0, 0
-	local renames = {}
-	while syncing do
-		local data, err, status = request("GET", "/files?offset=" .. offset .. "&limit=" .. PAGE_FILES)
-		if not data then
-			handleRequestError(err, status)
-			return false
+	-- The disk file may use another extension (.luau) than Studio's name.
+	if type(plan.paths) == "table" then
+		for studioPath, diskPath in pairs(plan.paths) do
+			if type(diskPath) == "string" then
+				local script = pathToScript[studioPath] or findScriptByPath(studioPath)
+				noteLanguage(script, diskPath)
+			end
 		end
-		if type(data) ~= "table" then
-			return false
+		refreshMapping()
+	end
+	if type(plan.routes) == "table" then
+		for _, route in ipairs(plan.routes) do
+			if type(route) == "table" and type(route.from) == "string" then
+				noteLanguage(findScriptByPath(route.from), route.to)
+			end
 		end
-		markOnline()
+		refreshMapping()
+	end
 
-		-- A newer server answers a page at a time; an older one sends a plain list.
-		local files = data
-		local following = nil
-		if type(data.files) == "table" then
-			files = data.files
-			following = tonumber(data.next)
-		end
-
-		for _, file in ipairs(files) do
-			if type(file) == "table"
-				and type(file.path) == "string"
-				and type(file.content) == "string"
-				and not pathToScript[file.path]
+	-- The file was renamed on disk while Tether was off: move the script
+	-- instead of deleting it and making a new one.
+	if type(plan.renames) == "table" then
+		for _, move in ipairs(plan.renames) do
+			if type(move) == "table"
+				and type(move.from) == "string"
+				and type(move.to) == "string"
 			then
-				local newPath = legacyNameFor(file.path, file.content)
-				if newPath then
-					table.insert(renames, { from = file.path, to = newPath })
-				elseif createFromPath(file.path, file.content) then
-					created += 1
-					if created % 50 == 0 then
-						task.wait()
-					end
+				local content = type(move.content) == "string" and move.content or nil
+				local movedScript = renameStudioScript(move.from, move.to, content)
+				if movedScript then
+					-- Keep the real extension (.luau) when the disk file uses it.
+					local diskPath = type(plan.paths) == "table" and plan.paths[move.to] or nil
+					noteLanguage(movedScript, diskPath)
+					addLog("received", "Moved", move.from .. " -> " .. move.to)
 				end
 			end
 		end
-
-		if not following then
-			break
-		end
-		offset = following
 	end
 
-	if created > 0 then
-		addLog("received", "Received", created .. (created == 1 and " script" or " scripts"))
-	end
-
-	if #renames > 0 then
-		local renamed = sendRenames(renames)
-		if renamed > 0 then
-			addLog("info", "Renamed", renamed .. (renamed == 1 and " file" or " files") .. " to the new names")
+	if type(plan.toStudio) == "table" then
+		for _, entry in ipairs(plan.toStudio) do
+			if type(entry) == "table"
+				and type(entry.path) == "string"
+				and type(entry.content) == "string"
+			then
+				local script = applyDiskFile(entry.path, entry.content)
+				if script then
+					addLog("received", "Received", entry.path)
+				end
+			end
 		end
 	end
-	return true
+
+	if type(plan.deleteStudio) == "table" then
+		for _, path in ipairs(plan.deleteStudio) do
+			if type(path) == "string" and deleteStudioScript(path) then
+				addLog("received", "Removed", path)
+			end
+		end
+	end
+
+	reportFailure(plan.errors, "Couldn't sync a script")
+
+	if type(plan.review) == "table" then
+		reviewItems = plan.review
+	else
+		reviewItems = {}
+	end
+	bulkDelete = type(plan.bulkDelete) == "table" and plan.bulkDelete or nil
+	renderReview()
+
+	if reviewCount() > 0 then
+		if not reviewNoticeShown then
+			reviewNoticeShown = true
+			addLog("info", "Needs review", reviewCount() .. " script(s) changed on both sides")
+		end
+	else
+		reviewNoticeShown = false
+	end
 end
 
-local function initializeSync()
+-- Compares base, disk, and Studio.  Large projects are sent in pages so one
+-- request never gets too big; the server remembers the earlier pages.
+local function reconcileOnce()
+	local token = syncToken
 	refreshMapping()
 	connectExistingScripts()
-
-	if not pullMissing() or not syncing then
-		return false
+	local files = collectStudioFiles()
+	local total = #files
+	local index = 1
+	local first = true
+	local last = total == 0
+	local excluded = {}
+	for path in pairs(excludedPaths) do
+		table.insert(excluded, path)
 	end
-	if not sendAll() then
-		return false
-	end
 
+	repeat
+		local chunk, bytes = {}, 0
+		while index <= total and #chunk < BATCH_FILES do
+			local item = files[index]
+			if #chunk > 0 and bytes + #item.content > BATCH_BYTES then
+				break
+			end
+			table.insert(chunk, { path = item.path, content = item.content })
+			bytes += #item.content
+			index += 1
+		end
+		last = index > total
+
+		if not syncing or token ~= syncToken then
+			-- Syncing was stopped or restarted; leave the newer pass alone.
+			return false
+		end
+
+		local plan, err, status = request("POST", "/reconcile", {
+			files = chunk,
+			complete = last,
+			skipped = skippedScripts,
+			excluded = excluded,
+			start = first,
+		})
+		if not plan then
+			handleRequestError(err, status)
+			return false
+		end
+		first = false
+		markOnline()
+		if type(plan.error) == "string" and plan.error ~= "" then
+			-- The server could not compare the folder at all (for example,
+			-- two files differ only in case).  Do not pretend it worked.
+			addLog("error", "Couldn't compare", plan.error)
+			reportFailure(plan.errors, "Couldn't sync a script")
+			return false
+		end
+		if type(plan.epoch) == "string" then
+			serverEpoch = plan.epoch
+		end
+		applyPlan(plan)
+		if last then
+			local revision = tonumber(plan.revision)
+			if revision then
+				lastRevision = revision
+			end
+		end
+		task.wait()
+	until last
+
+	if skippedScripts > 0 then
+		local shown = {}
+		for index = 1, math.min(#skippedNames, 5) do
+			table.insert(shown, skippedNames[index])
+		end
+		local detail = table.concat(shown, ", ")
+		if #skippedNames > 5 then
+			detail = detail .. ", ..."
+		end
+		addLog(
+			"error",
+			"Skipped " .. skippedScripts .. " script(s)",
+			"Too long for a file name: " .. detail
+		)
+	end
 	initialized = true
 	return true
 end
 
-local function applyChanges()
-	local changes, err, status = request("GET", "/changes")
-	if not changes then
+-- Two overlapping passes would interleave "start" and "complete" and could
+-- delete a script the other pass is still uploading, so only one runs.
+function reconcileAll()
+	if reconciling then
+		return true
+	end
+	reconciling = true
+	local ok, result = pcall(reconcileOnce)
+	reconciling = false
+	if not ok then
+		error(result, 0)
+	end
+	return result
+end
+
+function resolveConflict(path, choice)
+	if type(path) ~= "string" then
+		return
+	end
+	local body = { path = path, choice = choice }
+	if choice == "studio" then
+		-- Send what Studio has now, not the copy from when the Review item
+		-- was created; the user may have edited it since.
+		local script = findScriptByPath(path)
+		if script then
+			local ok, source = pcall(function()
+				return script.Source
+			end)
+			if ok and type(source) == "string" then
+				body.content = source
+			end
+		end
+	end
+	local result, err, status = request("POST", "/resolve", body)
+	if not result then
 		handleRequestError(err, status)
+		return
+	end
+	if not result.ok then
+		addLog("error", "Couldn't resolve", tostring(result.error or ""))
+		return
+	end
+	if type(result.applyStudio) == "table" then
+		applyDiskFile(result.applyStudio.path, result.applyStudio.content)
+	end
+	if type(result.deleteStudio) == "table" then
+		for _, item in ipairs(result.deleteStudio) do
+			deleteStudioScript(item)
+		end
+	end
+	for index = #reviewItems, 1, -1 do
+		if reviewItems[index].path == path then
+			table.remove(reviewItems, index)
+		end
+	end
+	renderReview()
+	addLog("success", choice == "studio" and "Kept Studio" or "Kept disk", path)
+end
+
+function decideBulkDelete(remove)
+	if not bulkDelete then
+		return
+	end
+	bulkDelete = nil
+	local plan, err, status = request("POST", "/reconcile", {
+		files = {},
+		complete = true,
+		confirmDeletes = remove == true,
+		keepDeletes = remove ~= true,
+	})
+	if not plan then
+		handleRequestError(err, status)
+		renderReview()
+		return
+	end
+	local revision = tonumber(plan.revision)
+	if revision then
+		lastRevision = revision
+	end
+	if type(plan.epoch) == "string" then
+		serverEpoch = plan.epoch
+	end
+	applyPlan(plan)
+	addLog("info", remove and "Deleted both ways" or "Kept both sides")
+end
+
+local function applyChanges()
+	local data, err, status = request("GET", "/changes?since=" .. lastRevision)
+	if not data then
+		handleRequestError(err, status)
+		if status and status >= 500 then
+			-- The server is answering but cannot serve changes; compare again.
+			initialized = false
+		end
 		return false, 0
 	end
-	if type(changes) ~= "table" then
+	if type(data) ~= "table" then
 		return false, 0
 	end
 
 	markOnline()
-	for index, change in ipairs(changes) do
-		if type(change) == "table"
-			and type(change.path) == "string"
-			and type(change.content) == "string"
-		then
-			local target = pathToScript[change.path]
-			if not target then
-				refreshMapping()
-				target = pathToScript[change.path]
-			end
+	if type(data.epoch) == "string" then
+		if serverEpoch ~= nil and data.epoch ~= serverEpoch then
+			-- The server restarted.  Its revision numbers start again, so the
+			-- old number would hide every new change.  Compare everything.
+			serverEpoch = data.epoch
+			lastRevision = 0
+			initialized = false
+			return true, 0
+		end
+		serverEpoch = data.epoch
+	end
+	if data.reset then
+		-- The change list is too old to replay; compare everything again.
+		lastRevision = 0
+		initialized = false
+		return true, 0
+	end
 
-			if target and target.Parent then
-				if applyContent(target, change.content) then
-					addLog("received", "Received", change.path)
+	local changes = type(data.changes) == "table" and data.changes or {}
+	local failed = 0
+	for index, change in ipairs(changes) do
+		if type(change) == "table" then
+			if change.kind == "delete" and type(change.path) == "string" then
+				if deleteStudioScript(change.path) then
+					addLog("received", "Removed", change.path)
 				end
-			else
-				local created = createFromPath(change.path, change.content)
-				if created then
+			elseif change.kind == "rename"
+				and type(change.from) == "string"
+				and type(change.to) == "string"
+			then
+				if renameStudioScript(change.from, change.to, change.content) then
+					addLog("received", "Renamed", change.to)
+				else
+					failed += 1
+					addLog("error", "Couldn't rename", change.to)
+				end
+			elseif type(change.path) == "string" and type(change.content) == "string" then
+				local script = applyDiskFile(change.path, change.content)
+				if script then
 					addLog("received", "Received", change.path)
+				else
+					failed += 1
+					addLog("error", "Couldn't update", change.path)
 				end
 			end
 		end
 		if index % 50 == 0 then
 			task.wait()
+		end
+	end
+
+	if failed > 0 then
+		-- Acknowledging would tell the server that Studio now has content it
+		-- never received, and the next comparison would trust that.  Compare
+		-- everything again instead, with the change still on the server.
+		initialized = false
+		return true, #changes
+	end
+
+	local revision = tonumber(data.revision)
+	if revision and revision >= lastRevision then
+		lastRevision = revision
+		local ack, ackErr, ackStatus = request("POST", "/changes/ack", { revision = revision })
+		if not ack then
+			handleRequestError(ackErr, ackStatus)
 		end
 	end
 	return true, #changes
@@ -2118,27 +3055,35 @@ local function syncLoop(token)
 		else
 			lastRetry = now
 			local pause = 1
-			if not initialized then
-				if initializeSync() then
-					failures = 0
+			local ok, loopErr = pcall(function()
+				if not initialized then
+					if reconcileAll() then
+						failures = 0
+					else
+						-- Back off instead of starting over every second.
+						failures += 1
+						pause = math.min(30, 2 ^ failures)
+						if serverDown and tryNearbyPorts() then
+							failures = 0
+							pause = 0
+						end
+					end
 				else
-					-- Back off instead of starting over every second.
-					failures += 1
-					pause = math.min(30, 2 ^ failures)
-				end
-			else
-				local ok, count = applyChanges()
-				if ok then
-					failures = 0
-					if needsResync then
-						-- Back online after a gap: send anything changed meanwhile.
-						needsResync = false
-						sendAll()
-					end
-					if count > 0 then
-						pause = 0 -- more changes may be waiting
+					local applied, count = applyChanges()
+					if applied then
+						failures = 0
+						if count > 0 then
+							pause = 0 -- more changes may be waiting
+						end
 					end
 				end
+			end)
+			if not ok then
+				if not loopErrorLogged then
+					loopErrorLogged = true
+					addLog("error", "Sync paused", tostring(loopErr))
+				end
+				pause = math.max(pause, 2)
 			end
 			task.wait(pause)
 		end
@@ -2155,16 +3100,27 @@ function startSync()
 	serverDown = true
 	linkState = nil
 	problem = nil
-	needsResync = false
 	lastHttpError = nil
 	lastRetry = 0
 	batchSupported = true
-	pending = {}
-	pendingScheduled = false
+	lastRevision = 0
+	serverEpoch = nil
+	reviewItems = {}
+	bulkDelete = nil
+	reviewNoticeShown = false
+	skippedScripts = 0
+	skippedNames = {}
+	excludedPaths = {}
+	loopErrorLogged = false
+	pendingWrites = {}
+	pendingRenames = {}
+	pendingDeletes = {}
+	flushScheduled = false
 	ignoreSource = {}
 
 	hideToast()
 	connectServices()
+	renderReview()
 	updateGui()
 
 	task.spawn(function()
@@ -2197,14 +3153,21 @@ function stopSync()
 	end
 	scriptConnections = {}
 
-	pending = {}
-	pendingScheduled = false
+	pendingWrites = {}
+	pendingRenames = {}
+	pendingDeletes = {}
+	flushScheduled = false
 	ignoreSource = {}
 	initialized = false
 	linkState = nil
 	problem = nil
+	lastRevision = 0
+	reviewItems = {}
+	bulkDelete = nil
+	renderReview()
 	updateGui()
 end
+
 
 -- Address and key changes ---------------------------------------------------
 
@@ -2272,7 +3235,7 @@ connectGui(ui.syncAllButton.MouseButton1Click, function()
 	if ui.syncAllState.disabled then
 		return
 	end
-	task.spawn(sendAll)
+	task.spawn(reconcileAll)
 end)
 
 connectGui(ui.clearButton.MouseButton1Click, clearLog)

@@ -7,6 +7,7 @@ never by people who just want to run Tether.
 from __future__ import annotations
 
 import os
+import platform
 import subprocess
 import sys
 from pathlib import Path
@@ -15,11 +16,18 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def executable_name() -> str:
+    machine = platform.machine().lower()
+    if machine in ("arm64", "aarch64"):
+        arch = "arm64"
+    elif machine in ("x86_64", "x86-64", "amd64", "x64"):
+        arch = "x64"
+    else:
+        raise SystemExit("Unsupported CPU: %s" % machine)
     if os.name == "nt":
-        return "tether-windows.exe"
+        return "tether-windows-%s.exe" % arch
     if sys.platform == "darwin":
-        return "tether-macos"
-    return "tether-linux"
+        return "tether-macos-%s" % arch
+    return "tether-linux-%s" % arch
 
 
 def main() -> int:

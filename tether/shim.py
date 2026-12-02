@@ -111,7 +111,10 @@ def install_command(config: Dict[str, object]) -> Optional[Path]:
 
 
 def on_path() -> bool:
-    return str(bin_dir()) in os.environ.get("PATH", "").split(os.pathsep)
+    """True when the folder holding the command is already on PATH."""
+    wanted = str(bin_dir()).rstrip("\\/")
+    entries = os.environ.get("PATH", "").split(os.pathsep)
+    return any(entry.rstrip("\\/") == wanted for entry in entries if entry)
 
 
 def _rc_file() -> Optional[Path]:
@@ -142,7 +145,9 @@ def add_to_path() -> Optional[Path]:
         return rc
     if text and not text.endswith("\n"):
         text += "\n"
-    block = '%s\nexport PATH="$HOME/.local/bin:$PATH"\n%s\n' % (BLOCK_START, BLOCK_END)
+    # The folder the command really lives in; "$HOME/.local/bin" is only right
+    # when that is where Tether put it.
+    block = '%s\nexport PATH="%s:$PATH"\n%s\n' % (BLOCK_START, bin_dir(), BLOCK_END)
     try:
         rc.write_text(text + block, encoding="utf-8")
     except OSError:

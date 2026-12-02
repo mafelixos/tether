@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
+import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Dict, Optional
@@ -16,6 +19,7 @@ from .paths import (
     LOCAL_HOST,
     PluginDirNotFound,
     TetherError,
+    app_dir,
     backups_dir,
     config_dir,
     config_file,
@@ -29,7 +33,7 @@ from .paths import (
     resolve_sync_path,
     save_config,
 )
-from .server import check_health, lan_address, port_is_free, read_pid, run_server
+from .server import check_health, lan_address, port_is_free, read_pid, request_shutdown, run_server
 
 NO_FOLDER = "No folder is set yet. Go to your scripts folder and run: tether set folder"
 
@@ -107,7 +111,12 @@ def build_parser() -> argparse.ArgumentParser:
     logs_parser.add_argument("-n", "--lines", type=int, default=50, help="how many lines (default 50)")
     logs_parser.add_argument("-f", "--follow", action="store_true", help="keep showing new lines")
 
-    subparsers.add_parser("update", parents=[common], help="check for a newer version")
+    update_parser = subparsers.add_parser(
+        "update", parents=[common], help="install the latest version"
+    )
+    update_parser.add_argument(
+        "--check", action="store_true", help="only check, don't install"
+    )
     return parser
 
 
@@ -155,21 +164,38 @@ def _plugin_version(config: Dict[str, object]) -> Optional[str]:
     return installer.installed_version({"plugins_dir": str(folder)})
 
 
-def _stop_running() -> None:
-    """Stop an old server so new settings take effect."""
+def _stop_running() -> bool:
+    """Stop an old server so new settings take effect.
+
+    Returns False when a server is still answering afterwards: starting a
+    second one would leave two servers fighting over the same folder.
+    """
     old = load_config()  # the settings on disk, before this command changes them
     token = str(old.get("token") or "")
-    if token and check_health(int(old.get("port") or DEFAULT_PORT), token):
-        service.stop_pid(read_pid())
+    port = int(old.get("port") or DEFAULT_PORT)
+    if not token or not check_health(port, token):
+        return True
+    service.stop_pid(read_pid())
+    for _ in range(30):
+        if not check_health(port, token):
+            return True
+        time.sleep(0.1)
+    return False
 
 
-def _start_background(config: Dict[str, object]) -> int:
+def _start_background(
+    config: Dict[str, object],
+    exec_args: Optional[list] = None,
+    env: Optional[dict] = None,
+) -> int:
     token = str(config.get("token") or "")
     if check_health(int(config.get("port") or DEFAULT_PORT), token):
         print("Tether is already running.")
         return 0
-    if not service.start_detached():
+    if not service.start_detached(exec_args, env=env):
+        # The new process died straight away, so there is nothing to wait for.
         print("Couldn't start Tether.")
+        print("Run 'tether doctor' to find out why, or 'tether run' to see the error.")
         return 1
     for _ in range(20):
         time.sleep(0.25)
@@ -187,16 +213,17 @@ def _apply_settings(config: Dict[str, object]) -> None:
     old = load_config()
     token = str(old.get("token") or "")
     was_running = bool(token and check_health(int(old.get("port") or DEFAULT_PORT), token))
-    if was_running:
-        service.stop_pid(read_pid())
+    stopped = _stop_running() if was_running else True
     installer.ensure_token(config)
     save_config(config)
     try:
         installer.refresh_installed_plugin(config)
     except (OSError, ValueError):
         pass
-    if was_running:
+    if was_running and stopped:
         _start_background(config)
+    elif was_running:
+        print("Tether is still running with the old settings. Restart it with: tether stop")
 
 
 def command_install(config: Dict[str, object], args: argparse.Namespace) -> int:
@@ -307,18 +334,38 @@ def command_status(config: Dict[str, object], args: argparse.Namespace) -> int:
         print("Project: %s" % name)
     folder = _folder(config)
     print("Folder: %s" % (folder if folder else "not set"))
+    if updater.configured():
+        available = updater.check_cached(config)
+        try:
+            save_config(config)
+        except OSError:
+            pass
+        if available:
+            print("Update available: %s (run: tether update)" % available)
     return 0
 
 
 def command_stop(config: Dict[str, object], args: argparse.Namespace) -> int:
     port = int(config.get("port") or DEFAULT_PORT)
     token = str(config.get("token") or "")
-    if token and check_health(port, token):
-        service.stop_pid(read_pid())
-        print("Tether stopped.")
-    else:
+    if not token or not check_health(port, token):
         print("Tether is not running.")
-    return 0
+        return 0
+    # Ask the server to stop itself, so it saves its state first.  This also
+    # works on Windows, where a signal would terminate it without cleanup.
+    if request_shutdown(port, token):
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if not check_health(port, token, timeout=0.3):
+                print("Tether stopped.")
+                return 0
+            time.sleep(0.1)
+    if service.stop_pid(read_pid()):
+        print("Tether stopped.")
+        return 0
+    print("Tether is still running.")
+    print("If it was started with 'tether run', stop it in that window.")
+    return 1
 
 
 def command_doctor(config: Dict[str, object], args: argparse.Namespace) -> int:
@@ -643,17 +690,101 @@ def command_update(config: Dict[str, object], args: argparse.Namespace) -> int:
     if release is None:
         print("Couldn't check for updates right now.")
         return 1
-    tag, url = release
-    if updater.is_newer(tag):
-        print("A newer version is available: %s (you have %s)." % (tag.lstrip("vV"), VERSION))
-        print("Download it: %s" % url)
-        print("Then, from the new folder, run: python3 -m tether install")
-    else:
+
+    latest = updater.clean_version(str(release.get("tag") or ""))
+    if not updater.is_newer(str(release.get("tag") or "")):
+        config["update_checked"] = int(time.time())
+        config["update_available"] = ""
+        save_config(config)
         print("Tether %s is up to date." % VERSION)
+        return 0
+
+    if getattr(args, "check", False):
+        config["update_checked"] = int(time.time())
+        config["update_available"] = latest
+        save_config(config)
+        print("A newer version is available: %s (you have %s)." % (latest, VERSION))
+        print("Run: tether update")
+        return 0
+
+    print("Updating Tether %s to %s..." % (VERSION, latest))
+    token = str(config.get("token") or "")
+    port = int(config.get("port") or DEFAULT_PORT)
+    was_running = bool(token and check_health(port, token))
+    if was_running and not _stop_running():
+        print("Tether is still running, so it can't be replaced. Run: tether stop")
+        return 1
+
+    plugin_folder: Optional[Path] = None
+    restart_args: Optional[list] = None
+    restart_env: Optional[dict] = None
+    try:
+        if getattr(sys, "frozen", False):
+            # A single-file program: replace the program that is running.
+            target = Path(sys.executable)
+            updater.install_binary(release, target)
+            restart_args = [str(target), "run"]
+            plugin_folder = Path(tempfile.mkdtemp(prefix="tether-plugin-"))
+            plugin_source = updater.download_plugin(release, plugin_folder)
+        else:
+            # A source copy: replace the private copy Tether runs from.
+            plugin_source = updater.install_source(release, app_dir())
+            try:
+                shim.install_command(config)
+            except OSError:
+                pass
+            # Restart from the new copy, not from the checkout this command
+            # may have been run from.
+            restart_env = os.environ.copy()
+            existing = restart_env.get("PYTHONPATH", "")
+            restart_env["PYTHONPATH"] = str(app_dir()) + (
+                os.pathsep + existing if existing else ""
+            )
+    except (updater.UpdateError, OSError, ValueError) as exc:
+        print("Couldn't update Tether: %s" % exc)
+        if was_running:
+            _start_background(config)
+        return 1
+    finally:
+        if plugin_folder is not None:
+            shutil.rmtree(plugin_folder, ignore_errors=True)
+
+    # The update itself is done.  A missing Studio folder must not make it
+    # look as though the new version wasn't installed.
+    try:
+        if plugin_source is not None:
+            installer.install_plugin(
+                config,
+                str(config.get("plugins_dir") or ""),
+                Path(plugin_source),
+                version=latest,
+            )
+        else:
+            print("The new plugin wasn't attached to the release; the old one is still installed.")
+    except TetherError as exc:
+        print("Tether %s is installed, but the plugin wasn't updated: %s" % (latest, exc))
+    except (OSError, ValueError) as exc:
+        print("Tether %s is installed, but the plugin wasn't updated: %s" % (latest, exc))
+
+    config["update_checked"] = int(time.time())
+    config["update_available"] = ""
+    save_config(config)
+
+    if was_running:
+        _start_background(config, restart_args, restart_env)
+    print("Tether %s is installed." % latest)
+    print("Restart Studio so it loads the new plugin.")
     return 0
 
 
 def main(argv=None) -> int:
+    # A Windows update renames the old build out of the way; remove it now
+    # that this launch is running from the new one.
+    try:
+        if getattr(sys, "frozen", False):
+            updater.cleanup_old_binary(Path(sys.executable))
+    except Exception:
+        pass
     parser = build_parser()
     args = parser.parse_args(argv)
     config = load_config()

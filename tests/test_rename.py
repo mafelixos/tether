@@ -44,7 +44,7 @@ class RenameTests(unittest.TestCase):
     def test_the_watcher_does_not_report_a_rename_as_a_change(self):
         self.folder.write("a.lua", "1")
         app = TetherApp(self.folder, "token")
-        self.assertEqual(app.rename_files([("a.lua", "a.server.lua")]), 1)
+        self.assertEqual(app.rename_files([("a.lua", "a.server.lua")])[0], 1)
         app.scan_once()
         self.assertEqual(app.take_changes(), [])
 

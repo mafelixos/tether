@@ -17,11 +17,13 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            artifact: tether-windows
+            artifact: tether-windows-x64
           - os: macos-latest
-            artifact: tether-macos
+            artifact: tether-macos-arm64
+          - os: macos-15-intel
+            artifact: tether-macos-x64
           - os: ubuntu-latest
-            artifact: tether-linux
+            artifact: tether-linux-x64
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -43,6 +45,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build source archive
+        run: python scripts/source_archive.py
       - uses: actions/download-artifact@v4
         with:
           path: dist

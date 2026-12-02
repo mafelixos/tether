@@ -96,8 +96,13 @@ def install_plugin(
     config: Dict[str, object],
     plugins_dir: Optional[str] = None,
     source: Optional[Path] = None,
+    version: Optional[str] = None,
 ) -> Path:
-    """Copy the plugin into Studio's folder, replacing an older Tether copy."""
+    """Copy the plugin into Studio's folder, replacing an older Tether copy.
+
+    ``version`` is the version being installed.  It is passed explicitly
+    during an update, because the running process still has the old one.
+    """
     folder = Path(plugins_dir) if plugins_dir else detect_plugins_dir(
         str(config.get("plugins_dir") or "")
     )
@@ -105,9 +110,11 @@ def install_plugin(
     port = int(config.get("port") or DEFAULT_PORT)
     source_path = Path(source) if source else plugin_source_path()
     text = source_path.read_text(encoding="utf-8")
-    _atomic_write(folder / PLUGIN_FILE_NAME, render_plugin(text, token, port))
+    _atomic_write(
+        folder / PLUGIN_FILE_NAME, render_plugin(text, token, port, version or VERSION)
+    )
     config["plugins_dir"] = str(folder)
-    config["installed_version"] = VERSION
+    config["installed_version"] = version or VERSION
     return folder / PLUGIN_FILE_NAME
 
 

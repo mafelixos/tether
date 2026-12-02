@@ -30,6 +30,9 @@ DEFAULT_CONFIG: Dict[str, object] = {
     "command_path": "",
     "projects": {},
     "active": "",
+    # The last update check, so a slow network doesn't delay every command.
+    "update_checked": 0,
+    "update_available": "",
 }
 
 

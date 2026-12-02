@@ -215,8 +215,14 @@ class ApiTests(unittest.TestCase):
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["port"], self.port)
 
-    def test_missing_token_is_rejected(self):
-        status, _ = self.call("GET", "/health", token=None)
+    def test_health_is_open_but_says_the_key_is_wrong(self):
+        status, payload = self.call("GET", "/health", token=None)
+        self.assertEqual(status, 200)
+        self.assertFalse(payload["authorized"])
+        self.assertNotIn("folder", payload)
+
+    def test_files_need_the_token(self):
+        status, _ = self.call("GET", "/files", token=None)
         self.assertEqual(status, 401)
 
     def test_wrong_token_is_rejected(self):
@@ -275,6 +281,109 @@ class ApiTests(unittest.TestCase):
 
         status, changes = self.call("GET", "/changes")
         self.assertEqual(changes, [])
+
+    def test_reconcile_answers_with_a_plan(self):
+        (self.root / "ServerScriptService").mkdir()
+        (self.root / "ServerScriptService" / "Main.server.lua").write_text(
+            "print(1)", encoding="utf-8"
+        )
+        status, plan = self.call("POST", "/reconcile", {"files": [], "start": True})
+        self.assertEqual(status, 200)
+        self.assertTrue(plan["ok"])
+        self.assertEqual(
+            plan["toStudio"],
+            [{"path": "ServerScriptService/Main.server.lua", "content": "print(1)"}],
+        )
+
+        # Studio says it has that script with other content.
+        status, plan = self.call(
+            "POST",
+            "/reconcile",
+            {"files": [{"path": "ServerScriptService/Main.server.lua", "content": "print(2)"}]},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(plan["toDisk"], 1)
+        self.assertEqual(
+            (self.root / "ServerScriptService" / "Main.server.lua").read_text(encoding="utf-8"),
+            "print(2)",
+        )
+
+    def test_a_rename_in_studio_moves_the_file_over_http(self):
+        (self.root / "old.server.lua").write_text("same", encoding="utf-8")
+        self.call(
+            "POST",
+            "/reconcile",
+            {"files": [{"path": "old.server.lua", "content": "same"}], "start": True},
+        )
+
+        status, plan = self.call(
+            "POST",
+            "/reconcile",
+            {"files": [{"path": "new.server.lua", "content": "same"}], "start": True},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(plan["deleteDisk"], 0)
+        self.assertIsNone(plan["bulkDelete"])
+        self.assertFalse((self.root / "old.server.lua").exists())
+        self.assertTrue((self.root / "new.server.lua").exists())
+
+    def test_a_rename_on_disk_tells_the_plugin_to_move_the_script(self):
+        (self.root / "old.server.lua").write_text("same", encoding="utf-8")
+        self.call(
+            "POST",
+            "/reconcile",
+            {"files": [{"path": "old.server.lua", "content": "same"}], "start": True},
+        )
+        (self.root / "old.server.lua").rename(self.root / "new.server.lua")
+
+        status, plan = self.call(
+            "POST",
+            "/reconcile",
+            {"files": [{"path": "old.server.lua", "content": "same"}], "start": True},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            plan["renames"],
+            [{"from": "old.server.lua", "to": "new.server.lua", "content": "same"}],
+        )
+        self.assertEqual(plan["deleteStudio"], [])
+        self.assertEqual(plan["toDisk"], 0)
+
+    def test_changes_can_be_read_without_losing_them(self):
+        (self.root / "a.lua").write_text("one", encoding="utf-8")
+        self.app.scan_once()
+
+        status, page = self.call("GET", "/changes?since=0")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(page["changes"]), 1)
+        revision = page["revision"]
+
+        # Reading again does not consume the change; only an ack does.
+        status, again = self.call("GET", "/changes?since=0")
+        self.assertEqual(len(again["changes"]), 1)
+
+        status, acked = self.call("POST", "/changes/ack", {"revision": revision})
+        self.assertEqual(status, 200)
+        self.assertTrue(acked["ok"])
+        status, empty = self.call("GET", "/changes?since=%d" % revision)
+        self.assertEqual(empty["changes"], [])
+
+    def test_a_conflict_can_be_settled_over_http(self):
+        (self.root / "a.server.lua").write_text("one", encoding="utf-8")
+        self.call("POST", "/reconcile", {"files": [{"path": "a.server.lua", "content": "one"}]})
+
+        (self.root / "a.server.lua").write_text("disk", encoding="utf-8")
+        status, plan = self.call(
+            "POST", "/reconcile", {"files": [{"path": "a.server.lua", "content": "studio"}]}
+        )
+        self.assertEqual(len(plan["review"]), 1)
+
+        status, result = self.call("POST", "/resolve", {"path": "a.server.lua", "choice": "studio"})
+        self.assertEqual(status, 200)
+        self.assertTrue(result["ok"])
+        self.assertEqual(
+            (self.root / "a.server.lua").read_text(encoding="utf-8"), "studio"
+        )
 
 
 if __name__ == "__main__":
