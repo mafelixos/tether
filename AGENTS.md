@@ -84,7 +84,9 @@ Goals, in order: **no bugs**, **very easy to use**, **zero config**.
 - Wrap every HTTP call in `pcall`.
 - If the server is unreachable, warn **once**, then retry quietly every
   **5 seconds**.
-- One toolbar button, **"Tether"**, toggles syncing and shows its state.
+- One toolbar button, **"Tether"**, opens and closes the sync window and shows
+  whether the window is open. The Connect button inside the window toggles
+  syncing.
 - On connect, reconcile every script; on `Source` change, wait **0.5s** and
   send; every **1 second** poll `GET /changes?since=<revision>` and apply the
   result, then acknowledge the revision.

@@ -29,6 +29,7 @@ def start_detached(
     exec_args: Optional[List[str]] = None,
     settle_seconds: float = 1.0,
     env: Optional[dict] = None,
+    cwd: Optional[str] = None,
 ) -> bool:
     """Start the server in the background, with no terminal attached.
 
@@ -50,6 +51,8 @@ def start_detached(
         kwargs["start_new_session"] = True  # survives closing the Terminal window
     if env is not None:
         kwargs["env"] = env
+    if cwd is not None:
+        kwargs["cwd"] = cwd
     try:
         child = subprocess.Popen(args, **kwargs)
     except OSError:
@@ -139,6 +142,32 @@ def _process_command(pid: int) -> str:
         return ""
 
 
+def _windows_python_command(pid: int) -> str:
+    """The command line of a Python process, or "" when it can't be read.
+
+    The image path only says ``python.exe``; the arguments are what tell us
+    whether this is a Tether server or an unrelated Python program.
+    """
+    try:
+        done = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "(Get-CimInstance Win32_Process -Filter \"ProcessId=%d\").CommandLine"
+                % pid,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return done.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 def _windows_command(pid: int) -> str:
     try:
         import ctypes
@@ -153,7 +182,13 @@ def _windows_command(pid: int) -> str:
             buffer = ctypes.create_unicode_buffer(size.value)
             if not kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
                 return ""
-            return buffer.value
+            image = buffer.value
+            # A source install runs as ``python.exe -m tether run``.  The
+            # image path is just python.exe, so ask Windows for the command
+            # line instead of guessing from the executable name.
+            if Path(image).name.lower().startswith(("python", "pythonw")):
+                return _windows_python_command(pid)
+            return image
         finally:
             kernel32.CloseHandle(handle)
     except (AttributeError, OSError, ValueError):

@@ -91,6 +91,14 @@ def install_command(config: Dict[str, object]) -> Optional[Path]:
     """Create the command. Returns None if another program owns that name."""
     target = command_path()
     target.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        # A running program can be renamed but not deleted on Windows.  Remove
+        # the copy left by an earlier uninstall now that it isn't running.
+        old = target.with_name(target.name + ".old")
+        try:
+            old.unlink()
+        except OSError:
+            pass
     if target.exists() and not _is_ours(target, config):
         return None
 
@@ -162,7 +170,17 @@ def remove_command(config: Dict[str, object]) -> None:
         try:
             target.unlink()
         except OSError:
-            pass
+            # Windows locks the running executable.  Renaming it out of the
+            # way still removes the command; install_command() deletes the
+            # .old copy on the next launch.
+            if os.name == "nt":
+                old = target.with_name(target.name + ".old")
+                try:
+                    if old.exists():
+                        old.unlink()
+                    os.replace(target, old)
+                except OSError:
+                    pass
     rc = _rc_file()
     if rc and rc.exists():
         try:

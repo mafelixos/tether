@@ -75,6 +75,10 @@ BAD_NAME_CHARS = set('\\:*?"<>|')
 
 LOGGER = logging.getLogger("tether")
 
+# Loopback requests must never be handed to an http_proxy from the
+# environment: a proxy cannot reach this computer's own server.
+_LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 # Longest first: ".server.lua" must win over ".lua".
 SCRIPT_SUFFIXES: Tuple[Tuple[str, str], ...] = (
     (".server.lua", "server"),
@@ -278,8 +282,16 @@ class SyncFolder:
             self._case_index.pop(case_key(path), None)
 
     def _ensure_free(self, normalised: str, resolved: Path) -> None:
+        folded = case_key(normalised)
         with self._index_lock:
-            existing = self._case_index.get(case_key(normalised))
+            existing = self._case_index.get(folded)
+        if existing is None:
+            # A file may have been added by another program since the index
+            # was last built.  Rebuild it once before trusting that the name
+            # is free, so two names cannot quietly merge on Windows or macOS.
+            self.refresh_index()
+            with self._index_lock:
+                existing = self._case_index.get(folded)
         if existing is not None and existing != normalised:
             raise NameClash(
                 "%s already exists as %s; names may differ only in upper/lower case"
@@ -349,7 +361,12 @@ class SyncFolder:
         normalised, resolved = safe_path(self.root, relative)
         if not isinstance(content, str):
             raise InvalidPath("That content isn't valid.")
-        encoded = content.encode("utf-8")
+        try:
+            encoded = content.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            # JSON can carry a lone surrogate (for example "\ud800"), which
+            # cannot be written as UTF-8.  Treat it as bad input, not a crash.
+            raise InvalidPath("That content isn't valid.") from exc
         if len(encoded) > MAX_CONTENT_BYTES:
             raise TooManyFiles("That script is too large.")
         self._ensure_free(normalised, resolved)
@@ -479,9 +496,14 @@ class SyncFolder:
                 if script_info(name) is not None:
                     full = Path(dirpath) / name
                     try:
-                        yield full.relative_to(self.root).as_posix()
-                    except ValueError:
+                        relative = full.relative_to(self.root).as_posix()
+                        # os.walk decodes an unreadable byte as a surrogate
+                        # escape.  Such a name cannot be UTF-8 JSON, so leave
+                        # it out instead of letting every response fail.
+                        relative.encode("utf-8")
+                    except (ValueError, UnicodeEncodeError):
                         continue
+                    yield relative
 
 
 # -- Shared state ------------------------------------------------------------
@@ -1299,7 +1321,9 @@ class TetherApp:
             del digest
             self._emit({"kind": "delete", "path": path, "key": key})
 
-        if removed:
+        if removed or set(current) - set(snapshot):
+            # Keep the case index current for files added or removed outside
+            # Tether, so the next Studio write sees the real names on disk.
             self.folder.refresh_index()
 
     def watch(self) -> None:
@@ -1399,6 +1423,10 @@ class TetherApp:
                     "hash": content_hash(content),
                 }
 
+        # Remember the modification times from before the read, so the loop
+        # below can tell whether a file changed while list_files() was reading
+        # it.  Without that, the newer mtime would be marked as already seen.
+        listed_before = self.folder.snapshot()
         try:
             listed = self.folder.list_files()
         except NameClash as exc:
@@ -1475,9 +1503,14 @@ class TetherApp:
                 self.disk_paths[key] = entry["path"]
                 self.disk_hashes[entry["path"]] = entry["hash"]
                 try:
-                    self.snapshot[entry["path"]] = self.folder.mtime(entry["path"])
+                    current_mtime = self.folder.mtime(entry["path"])
                 except (InvalidPath, OSError):
-                    pass
+                    continue
+                # Only record the mtime when it still belongs to the content
+                # list_files() read.  If the file changed in between, leave the
+                # old value so the watcher picks the newer content up.
+                if listed_before.get(entry["path"]) == current_mtime:
+                    self.snapshot[entry["path"]] = current_mtime
 
         to_studio: List[Dict[str, str]] = []
         delete_studio: List[Dict[str, str]] = []
@@ -1704,9 +1737,14 @@ class TetherApp:
                     self.disk_paths[key] = entry["path"]
                     self.self_writes[entry["path"]] = entry["content"]
                     try:
-                        self.snapshot[entry["path"]] = self.folder.mtime(entry["path"])
+                        current_mtime = self.folder.mtime(entry["path"])
                     except (InvalidPath, OSError):
                         pass
+                    else:
+                        # Same rule as above: never mark a newer edit as seen
+                        # just because the older content is being sent now.
+                        if listed_before.get(entry["path"]) == current_mtime:
+                            self.snapshot[entry["path"]] = current_mtime
                     self.disk_hashes[entry["path"]] = entry["hash"]
             for entry in delete_studio:
                 key = key_of(entry["path"])
@@ -2298,7 +2336,7 @@ def check_health(port: int, token: str, timeout: float = 1.5) -> Optional[dict]:
         headers={"X-Tether-Token": token},
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _LOOPBACK_OPENER.open(request, timeout=timeout) as response:
             data = json.loads(response.read().decode("utf-8"))
     except (urllib.error.URLError, OSError, ValueError):
         return None
@@ -2317,7 +2355,7 @@ def request_shutdown(port: int, token: str, timeout: float = 2.0) -> bool:
         },
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _LOOPBACK_OPENER.open(request, timeout=timeout) as response:
             data = json.loads(response.read().decode("utf-8"))
     except (urllib.error.URLError, OSError, ValueError):
         return False
@@ -2340,7 +2378,8 @@ def port_is_free(port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         try:
             sock.bind(("127.0.0.1", port))
-        except OSError:
+        except (OSError, OverflowError):
+            # An out-of-range port is just as unavailable as a busy one.
             return False
     return True
 
@@ -2409,12 +2448,14 @@ def run_server(
             app.folder_label = shown
         preferred = int(port or config.get("port") or DEFAULT_PORT)
         chosen = preferred
-        for candidate in range(preferred, preferred + 50):
+        # A port number is at most 65535; stop before bind() is asked to try
+        # 65536, which raises OverflowError instead of OSError.
+        for candidate in range(preferred, min(preferred + 50, 65536)):
             try:
                 server = TetherHTTPServer((host, candidate), app)
                 chosen = candidate
                 break
-            except OSError:
+            except (OSError, OverflowError):
                 continue
         if server is None:
             LOGGER.error("Something went wrong")

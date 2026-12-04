@@ -125,8 +125,14 @@ def _apply_options(args: argparse.Namespace, config: Dict[str, object]) -> Dict[
     if path:
         projects.set_active_folder(config, Path(path))
     port = getattr(args, "port", None)
-    if port:
-        config["port"] = int(port)
+    if port is not None:
+        try:
+            port = int(port)
+        except (TypeError, ValueError):
+            port = 0
+        if not 1024 <= port <= 65535:
+            raise TetherError("Choose a port between 1024 and 65535.")
+        config["port"] = port
     plugins_dir = getattr(args, "plugins_dir", None)
     if plugins_dir:
         config["plugins_dir"] = str(Path(plugins_dir).expanduser())
@@ -187,12 +193,13 @@ def _start_background(
     config: Dict[str, object],
     exec_args: Optional[list] = None,
     env: Optional[dict] = None,
+    cwd: Optional[str] = None,
 ) -> int:
     token = str(config.get("token") or "")
     if check_health(int(config.get("port") or DEFAULT_PORT), token):
         print("Tether is already running.")
         return 0
-    if not service.start_detached(exec_args, env=env):
+    if not service.start_detached(exec_args, env=env, cwd=cwd):
         # The new process died straight away, so there is nothing to wait for.
         print("Couldn't start Tether.")
         print("Run 'tether doctor' to find out why, or 'tether run' to see the error.")
@@ -464,6 +471,16 @@ def command_run(config: Dict[str, object], args: argparse.Namespace) -> int:
 
 
 def command_start(config: Dict[str, object], args: argparse.Namespace) -> int:
+    # A new --path must take effect now, not after the user remembers to
+    # restart.  _stop_running reads the old config from disk, which still has
+    # the old settings, so it stops the server that is actually running.
+    if getattr(args, "path", None):
+        old = load_config()
+        token = str(old.get("token") or "")
+        if token and check_health(int(old.get("port") or DEFAULT_PORT), token):
+            if not _stop_running():
+                print("Tether is still running with the old folder. Restart it with: tether stop")
+                return 1
     failed = _prepare(config)
     if failed is not None:
         return failed
@@ -718,6 +735,7 @@ def command_update(config: Dict[str, object], args: argparse.Namespace) -> int:
     plugin_folder: Optional[Path] = None
     restart_args: Optional[list] = None
     restart_env: Optional[dict] = None
+    restart_cwd: Optional[str] = None
     try:
         if getattr(sys, "frozen", False):
             # A single-file program: replace the program that is running.
@@ -734,23 +752,25 @@ def command_update(config: Dict[str, object], args: argparse.Namespace) -> int:
             except OSError:
                 pass
             # Restart from the new copy, not from the checkout this command
-            # may have been run from.
+            # may have been run from.  The current directory comes before
+            # PYTHONPATH in ``python -m``, so move there as well.
             restart_env = os.environ.copy()
             existing = restart_env.get("PYTHONPATH", "")
             restart_env["PYTHONPATH"] = str(app_dir()) + (
                 os.pathsep + existing if existing else ""
             )
+            restart_cwd = str(app_dir())
     except (updater.UpdateError, OSError, ValueError) as exc:
         print("Couldn't update Tether: %s" % exc)
+        if plugin_folder is not None:
+            shutil.rmtree(plugin_folder, ignore_errors=True)
         if was_running:
             _start_background(config)
         return 1
-    finally:
-        if plugin_folder is not None:
-            shutil.rmtree(plugin_folder, ignore_errors=True)
 
     # The update itself is done.  A missing Studio folder must not make it
-    # look as though the new version wasn't installed.
+    # look as though the new version wasn't installed.  Install the plugin
+    # before deleting the temporary folder that holds the downloaded copy.
     try:
         if plugin_source is not None:
             installer.install_plugin(
@@ -765,13 +785,16 @@ def command_update(config: Dict[str, object], args: argparse.Namespace) -> int:
         print("Tether %s is installed, but the plugin wasn't updated: %s" % (latest, exc))
     except (OSError, ValueError) as exc:
         print("Tether %s is installed, but the plugin wasn't updated: %s" % (latest, exc))
+    finally:
+        if plugin_folder is not None:
+            shutil.rmtree(plugin_folder, ignore_errors=True)
 
     config["update_checked"] = int(time.time())
     config["update_available"] = ""
     save_config(config)
 
     if was_running:
-        _start_background(config, restart_args, restart_env)
+        _start_background(config, restart_args, restart_env, cwd=restart_cwd)
     print("Tether %s is installed." % latest)
     print("Restart Studio so it loads the new plugin.")
     return 0

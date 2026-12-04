@@ -11,6 +11,7 @@ from pathlib import Path
 from tether.server import (
     MAX_CONTENT_BYTES,
     InvalidPath,
+    NameClash,
     SyncFolder,
     TetherApp,
     TetherHTTPServer,
@@ -125,6 +126,23 @@ class SyncFolderTests(unittest.TestCase):
     def test_refuses_oversized_script(self):
         with self.assertRaises(TooManyFiles):
             self.folder.write("big.lua", "x" * (MAX_CONTENT_BYTES + 1))
+
+    def test_case_clash_sees_a_file_added_after_startup(self):
+        (self.root / "main.lua").write_text("one\n", encoding="utf-8")
+        with self.assertRaises(NameClash):
+            self.folder.write("Main.lua", "two\n")
+
+    def test_refuses_content_that_is_not_utf8(self):
+        with self.assertRaises(InvalidPath):
+            self.folder.write("a.lua", "\ud800")
+
+    def test_skips_a_file_name_that_is_not_utf8(self):
+        name = os.fsdecode(b"caf\xe9.lua")
+        try:
+            (self.root / name).write_text("x", encoding="utf-8")
+        except OSError:
+            self.skipTest("This system doesn't allow a non-UTF-8 file name.")
+        self.assertEqual(self.folder.list_files(), [])
 
 
 class ChangeTrackingTests(unittest.TestCase):

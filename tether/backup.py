@@ -38,7 +38,7 @@ def prune(project: str) -> None:
 
 
 def create_backup(project: str, folder: Path) -> Tuple[Path, int]:
-    """Zip every .lua file in the folder. Returns (zip path, file count)."""
+    """Zip every .lua or .luau file. Returns (zip path, file count)."""
     folder = Path(folder)
     if not folder.is_dir():
         raise FileNotFoundError("The project folder doesn't exist.")
@@ -51,7 +51,7 @@ def create_backup(project: str, folder: Path) -> Tuple[Path, int]:
             dirnames[:] = sorted(name for name in dirnames if not name.startswith("."))
             for name in sorted(filenames):
                 full = Path(dirpath) / name
-                if not name.lower().endswith(".lua") or full.is_symlink():
+                if not name.lower().endswith((".lua", ".luau")) or full.is_symlink():
                     continue
                 archive.write(full, full.relative_to(folder).as_posix())
                 count += 1

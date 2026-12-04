@@ -91,14 +91,16 @@ def decode_name(encoded: str) -> Optional[str]:
 
     raw = bytearray()
     position = 0
-    for match in _ESCAPE.finditer(text):
-        raw += text[position:match.start()].encode("utf-8")
-        raw.append(int(match.group(1), 16))
-        position = match.end()
-    raw += text[position:].encode("utf-8")
     try:
+        for match in _ESCAPE.finditer(text):
+            raw += text[position:match.start()].encode("utf-8")
+            raw.append(int(match.group(1), 16))
+            position = match.end()
+        raw += text[position:].encode("utf-8")
         return raw.decode("utf-8")
-    except UnicodeDecodeError:
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        # A surrogate escape (from a file name that isn't valid UTF-8) cannot
+        # be encoded, and an escape may decode to bytes that aren't UTF-8.
         return None
 
 

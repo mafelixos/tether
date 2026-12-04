@@ -116,6 +116,8 @@ def load_config(path: Optional[Path] = None) -> Dict[str, object]:
         config["port"] = int(config["port"])
     except (TypeError, ValueError):
         config["port"] = DEFAULT_PORT
+    if not 1024 <= config["port"] <= 65535:
+        config["port"] = DEFAULT_PORT
     if config.get("host") not in (LOCAL_HOST, LAN_HOST):
         config["host"] = LOCAL_HOST
     if not isinstance(config.get("projects"), dict):

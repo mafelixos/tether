@@ -6,6 +6,7 @@ Lua interpreter and compares it with the Python copy, so a change to one side
 cannot silently drift away from the other.
 """
 
+import os
 import shutil
 import subprocess
 import tempfile
@@ -99,10 +100,20 @@ class PythonNameTests(unittest.TestCase):
         self.assertIsNone(encode_name(""))
 
 
-@unittest.skipIf(lua_binary() is None, "no Lua interpreter is installed")
+IN_CI = os.environ.get("CI", "").lower() == "true"
+
+
+@unittest.skipIf(
+    lua_binary() is None and not IN_CI,
+    "no Lua interpreter is installed",
+)
 class LuaNameTests(unittest.TestCase):
     def setUp(self):
         self.lua = lua_binary()
+        if self.lua is None:
+            # CI installs Lua on every runner.  If that ever stops working,
+            # fail instead of silently skipping the Python/plugin comparison.
+            self.fail("Lua is required in CI to check the plugin's name rules")
 
     def run_lua(self, names):
         payload = "\n".join(hex_of(name) for name in names) + "\n"

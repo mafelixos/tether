@@ -19,11 +19,15 @@ before reporting a problem.
 
 ## What Tether protects against
 
-- **Programs and computers without the access key.** Every request must carry
-  a random access key in the `X-Tether-Token` header. The key is compared in
-  constant time. A missing or wrong key gets `401 Unauthorized`. This is the
-  main protection, and it is how Tether tells your plugin apart from anything
-  else that can reach the server.
+- **Programs and computers without the access key.** Every request except
+  `GET /health` must carry a random access key in the `X-Tether-Token` header.
+  The key is compared in constant time. A missing or wrong key gets
+  `401 Unauthorized`. This is the main protection, and it is how Tether tells
+  your plugin apart from anything else that can reach the server.
+  `GET /health` is deliberately open so the plugin can tell "no server" apart
+  from "wrong key": it returns `200` with the Tether version, the port, the
+  latest version, and `"authorized": false` when the key is missing or wrong.
+  The project name and folder are only included when the key is correct.
 - **Web pages in your browser.** Browsers send an `Origin` header, and Tether
   rejects every request that has one. In the default local-only mode it also
   rejects requests whose `Host` header isn't `localhost` or `127.0.0.1`, which

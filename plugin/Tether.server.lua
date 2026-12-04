@@ -91,6 +91,12 @@ local function isRemoteAddress(text)
 	return host ~= "127.0.0.1" and host ~= "localhost"
 end
 
+-- The host without its port.  Ordinary messages never show ports; the
+-- Settings field keeps the full address the user edits.
+local function displayAddress(text)
+	return (string.match(text, "^(.-):%d+$") or text)
+end
+
 local address = normalizeAddress(plugin:GetSetting("TetherAddress")) or DEFAULT_ADDRESS
 local baseUrl = "http://" .. address
 local notifyEnabled = plugin:GetSetting("TetherNotify") ~= false
@@ -855,6 +861,9 @@ local function buildUi()
 			button.Font = Enum.Font.BuilderSansMedium
 			button.TextSize = 12
 			button.Text = spec[2]
+			-- "Review (100)" is wider than a tab at the minimum window size.
+			-- Shorten the label instead of letting it spill over the tab bar.
+			button.TextTruncate = Enum.TextTruncate.AtEnd
 			button.Parent = tabBar
 
 			local line = Instance.new("Frame")
@@ -1714,7 +1723,7 @@ local function updateGui()
 		hint = "Waiting for Tether to start."
 	elseif syncing then
 		label, color, glyph = "Connected", palette.green, "check"
-		hint = "Syncing with " .. address
+		hint = "Syncing with " .. displayAddress(address)
 	elseif serverFound then
 		label, color, glyph = "Ready", palette.accent, "dot"
 		hint = "Tether is running."
@@ -1838,7 +1847,7 @@ local function promptConnect()
 	if not widget.Enabled then
 		widget.Enabled = true
 	end
-	showToast("Tether is running at " .. address .. ". Connect and start syncing?")
+	showToast("Tether is running at " .. displayAddress(address) .. ". Connect and start syncing?")
 end
 
 -- Talking to the server -----------------------------------------------------
@@ -1928,6 +1937,13 @@ local function request(method, path, body)
 		task.wait(15)
 	end
 	return result, err, status
+end
+
+-- True when a request still belongs to the sync session that started it.
+-- Without this a slow response from an old session can be applied after the
+-- user stopped syncing or changed the address.
+local function stillCurrent(token, serverAddress)
+	return syncing and token == syncToken and baseUrl == serverAddress
 end
 
 -- Sorts a failed request into "throttled", "refused", "blocked", "offline", or "error".
@@ -2478,7 +2494,9 @@ local function noteRoutes(result)
 	end
 end
 
-local function sendScripts(list)
+local function sendScripts(list, token, serverAddress)
+	token = token or syncToken
+	serverAddress = serverAddress or baseUrl
 	local items, bytes, sent = {}, 0, 0
 	for _, script in ipairs(list) do
 		local path = scriptToPath[script]
@@ -2490,6 +2508,10 @@ local function sendScripts(list)
 				addLog("error", "Couldn't read a script", tostring(script:GetFullName()))
 			else
 				if #items >= BATCH_FILES or (#items > 0 and bytes + #source > BATCH_BYTES) then
+					if not stillCurrent(token, serverAddress) then
+						-- Stop before the next batch goes to a new address.
+						return false, sent
+					end
 					local done, result = sendItems(items)
 					if not done then
 						return false, sent
@@ -2505,6 +2527,9 @@ local function sendScripts(list)
 		end
 	end
 	if #items > 0 then
+		if not stillCurrent(token, serverAddress) then
+			return false, sent
+		end
 		local done, result = sendItems(items)
 		if not done then
 			return false, sent
@@ -2518,6 +2543,11 @@ end
 
 local function flushChanges()
 	refreshMapping()
+	local token = syncToken
+	local serverAddress = baseUrl
+	if not stillCurrent(token, serverAddress) then
+		return
+	end
 
 	-- Deletes go first, so a new script may reuse an old name.
 	local deletes = {}
@@ -2545,6 +2575,10 @@ local function flushChanges()
 				addLog("sent", "Removed", result.deleted == 1 and deletes[1] or (result.deleted .. " files"))
 			end
 		end
+	end
+
+	if not stillCurrent(token, serverAddress) then
+		return
 	end
 
 	-- Renames, so the following writes go to the new name.
@@ -2587,6 +2621,10 @@ local function flushChanges()
 		end
 	end
 
+	if not stillCurrent(token, serverAddress) then
+		return
+	end
+
 	-- Writes last, with the new names.
 	local list = {}
 	for script in pairs(pendingWrites) do
@@ -2606,7 +2644,7 @@ local function flushChanges()
 	end
 	pendingWrites = {}
 	if #list > 0 then
-		local ok, sent = sendScripts(list)
+		local ok, sent = sendScripts(list, token, serverAddress)
 		if ok then
 			markOnline()
 			if sent == 1 then
@@ -2793,6 +2831,7 @@ end
 -- request never gets too big; the server remembers the earlier pages.
 local function reconcileOnce()
 	local token = syncToken
+	local serverAddress = baseUrl
 	refreshMapping()
 	connectExistingScripts()
 	local files = collectStudioFiles()
@@ -2818,7 +2857,7 @@ local function reconcileOnce()
 		end
 		last = index > total
 
-		if not syncing or token ~= syncToken then
+		if not stillCurrent(token, serverAddress) then
 			-- Syncing was stopped or restarted; leave the newer pass alone.
 			return false
 		end
@@ -2832,6 +2871,11 @@ local function reconcileOnce()
 		})
 		if not plan then
 			handleRequestError(err, status)
+			return false
+		end
+		if not stillCurrent(token, serverAddress) then
+			-- The response belongs to a session that has since ended.  Never
+			-- apply its deletes or writes to the new session.
 			return false
 		end
 		first = false
@@ -2962,7 +3006,14 @@ function decideBulkDelete(remove)
 end
 
 local function applyChanges()
+	local token = syncToken
+	local serverAddress = baseUrl
 	local data, err, status = request("GET", "/changes?since=" .. lastRevision)
+	if not stillCurrent(token, serverAddress) then
+		-- A slow response from an old session must not be written into
+		-- Studio or acknowledged to the server now configured.
+		return false, 0
+	end
 	if not data then
 		handleRequestError(err, status)
 		if status and status >= 500 then
@@ -3031,6 +3082,13 @@ local function applyChanges()
 		-- Acknowledging would tell the server that Studio now has content it
 		-- never received, and the next comparison would trust that.  Compare
 		-- everything again instead, with the change still on the server.
+		initialized = false
+		return true, #changes
+	end
+
+	if not stillCurrent(token, serverAddress) then
+		-- Applied, but a new session has started: compare everything again
+		-- instead of acknowledging the old revision to the new server.
 		initialized = false
 		return true, #changes
 	end

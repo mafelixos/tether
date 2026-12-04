@@ -229,10 +229,12 @@ tether pair
 install the plugin, open the Tether window, enter the address under Settings,
 and paste the key into the Access key field that appears.
 
-Every request must carry the access key, and requests without it are rejected.
-The connection is not encrypted, so anyone who can observe the network could
-read the key and your scripts. Use this only on networks you trust, or tunnel
-the connection through a VPN or SSH. Run `tether pair --reset` to replace a key
+Every request except the open `/health` check must carry the access key;
+requests without it are rejected. `/health` only reports the version, port, and
+whether the key matched. The connection is not encrypted, so anyone who can
+observe the network could read the key and your scripts. Use this only on
+networks you trust, or tunnel the connection through a VPN or SSH. Run
+`tether pair --reset` to replace a key
 that may have been exposed, and `tether set listen local` to turn network access
 off. See [SECURITY.md](SECURITY.md) for details.
 
@@ -366,9 +368,10 @@ Your scripts and backups are not touched.
 
 ## Security
 
-Tether is local-only by default and requires an access key on every request.
-See [SECURITY.md](SECURITY.md) for the full model and how to report a
-vulnerability.
+Tether is local-only by default and requires an access key on every request
+except the open `/health` check, which reports only the version, port, and
+whether the key matched. See [SECURITY.md](SECURITY.md) for the full model and
+how to report a vulnerability.
 
 ## Contributing
 
