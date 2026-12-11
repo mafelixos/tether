@@ -26,6 +26,7 @@ from .paths import (
     data_dir,
     detect_plugins_dir,
     load_config,
+    load_config_checked,
     lock_file,
     log_file,
     pid_file,
@@ -135,7 +136,9 @@ def _apply_options(args: argparse.Namespace, config: Dict[str, object]) -> Dict[
         config["port"] = port
     plugins_dir = getattr(args, "plugins_dir", None)
     if plugins_dir:
-        config["plugins_dir"] = str(Path(plugins_dir).expanduser())
+        # Store an absolute path: a later command may run from another folder,
+        # and a relative "plugins" would then point somewhere else.
+        config["plugins_dir"] = str(Path(plugins_dir).expanduser().resolve())
     return config
 
 
@@ -179,7 +182,14 @@ def _stop_running() -> bool:
     old = load_config()  # the settings on disk, before this command changes them
     token = str(old.get("token") or "")
     port = int(old.get("port") or DEFAULT_PORT)
-    if not token or not check_health(port, token):
+    if not token:
+        # The config may be damaged, but the pid file still names the server
+        # we started.  Stop it by pid so a new key or port can take effect.
+        pid = read_pid()
+        if pid:
+            service.stop_pid(pid)
+        return True
+    if not check_health(port, token):
         return True
     service.stop_pid(read_pid())
     for _ in range(30):
@@ -196,9 +206,17 @@ def _start_background(
     cwd: Optional[str] = None,
 ) -> int:
     token = str(config.get("token") or "")
-    if check_health(int(config.get("port") or DEFAULT_PORT), token):
-        print("Tether is already running.")
-        return 0
+    port = int(config.get("port") or DEFAULT_PORT)
+    health = check_health(port, token)
+    if health:
+        if health.get("authorized"):
+            print("Tether is already running.")
+            return 0
+        # Another Tether server has this port with a different key.  Starting
+        # here would either fail to bind or leave the plugin unable to connect.
+        print("Another Tether server is using port %d with a different key." % port)
+        print("Run 'tether doctor' to choose a free port or fix the key.")
+        return 1
     if not service.start_detached(exec_args, env=env, cwd=cwd):
         # The new process died straight away, so there is nothing to wait for.
         print("Couldn't start Tether.")
@@ -343,10 +361,11 @@ def command_status(config: Dict[str, object], args: argparse.Namespace) -> int:
     print("Folder: %s" % (folder if folder else "not set"))
     if updater.configured():
         available = updater.check_cached(config)
-        try:
-            save_config(config)
-        except OSError:
-            pass
+        if getattr(args, "config_ok", True):
+            try:
+                save_config(config)
+            except OSError:
+                pass
         if available:
             print("Update available: %s (run: tether update)" % available)
     return 0
@@ -740,10 +759,14 @@ def command_update(config: Dict[str, object], args: argparse.Namespace) -> int:
         if getattr(sys, "frozen", False):
             # A single-file program: replace the program that is running.
             target = Path(sys.executable)
-            updater.install_binary(release, target)
-            restart_args = [str(target), "run"]
+            # Fetch the plugin before touching the binary.  If the download
+            # fails, the old version stays installed and the update can be
+            # retried; otherwise the next run would say "up to date" with an
+            # old plugin.
             plugin_folder = Path(tempfile.mkdtemp(prefix="tether-plugin-"))
             plugin_source = updater.download_plugin(release, plugin_folder)
+            updater.install_binary(release, target)
+            restart_args = [str(target), "run"]
         else:
             # A source copy: replace the private copy Tether runs from.
             plugin_source = updater.install_source(release, app_dir())
@@ -810,7 +833,10 @@ def main(argv=None) -> int:
         pass
     parser = build_parser()
     args = parser.parse_args(argv)
-    config = load_config()
+    config, config_ok = load_config_checked()
+    # Remember whether the file was usable.  Commands that save the config
+    # must not write defaults over a corrupt file.
+    args.config_ok = config_ok
     projects.ensure_projects(config)
     try:
         _apply_options(args, config)

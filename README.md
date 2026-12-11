@@ -230,10 +230,11 @@ install the plugin, open the Tether window, enter the address under Settings,
 and paste the key into the Access key field that appears.
 
 Every request except the open `/health` check must carry the access key;
-requests without it are rejected. `/health` only reports the version, port, and
-whether the key matched. The connection is not encrypted, so anyone who can
-observe the network could read the key and your scripts. Use this only on
-networks you trust, or tunnel the connection through a VPN or SSH. Run
+requests without it are rejected. `/health` reports the version, port, whether
+the key matched, and the latest release it knows about. When the key matches it
+also names the open project and its folder. The connection is not encrypted, so
+anyone who can observe the network could read the key and your scripts. Use this
+only on networks you trust, or tunnel the connection through a VPN or SSH. Run
 `tether pair --reset` to replace a key
 that may have been exposed, and `tether set listen local` to turn network access
 off. See [SECURITY.md](SECURITY.md) for details.

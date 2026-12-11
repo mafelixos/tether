@@ -12,7 +12,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 APP_NAME = "Tether"
 PLUGIN_FILE_NAME = "Tether.server.lua"
@@ -99,16 +99,31 @@ def app_dir() -> Path:
     return data_dir() / "app"
 
 
-def load_config(path: Optional[Path] = None) -> Dict[str, object]:
-    """Read the config, filling in defaults for anything missing or broken."""
+def load_config_checked(
+    path: Optional[Path] = None,
+) -> Tuple[Dict[str, object], bool]:
+    """Read the config and say whether the file itself could be used.
+
+    ``load_config`` has to be forgiving, so a missing or damaged file becomes
+    defaults.  Callers that write the config back need to know the difference;
+    saving those defaults would wipe a file that is only temporarily unreadable.
+    """
     target = Path(path) if path else config_file()
     config = copy.deepcopy(DEFAULT_CONFIG)
     try:
-        raw = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return config
+        text = target.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        # Nothing to protect: saving the defaults is exactly what a first run
+        # should do.
+        return config, True
+    except OSError:
+        return config, False
+    try:
+        raw = json.loads(text)
+    except ValueError:
+        return config, False
     if not isinstance(raw, dict):
-        return config
+        return config, False
     for key in DEFAULT_CONFIG:
         if key in raw:
             config[key] = raw[key]
@@ -124,7 +139,12 @@ def load_config(path: Optional[Path] = None) -> Dict[str, object]:
         config["projects"] = {}
     if not isinstance(config.get("active"), str):
         config["active"] = ""
-    return config
+    return config, True
+
+
+def load_config(path: Optional[Path] = None) -> Dict[str, object]:
+    """Read the config, filling in defaults for anything missing or broken."""
+    return load_config_checked(path)[0]
 
 
 def save_config(config: Dict[str, object], path: Optional[Path] = None) -> Path:

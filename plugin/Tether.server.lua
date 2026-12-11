@@ -23,6 +23,9 @@ local MASK = string.rep("•", 12)
 local REQUEST_BUDGET = 400
 local BATCH_FILES = 100
 local BATCH_BYTES = 400000
+-- More deletions than this at once must become a Review question, not an
+-- action.  This matches BULK_DELETE_FILES in tether/server.py.
+local BULK_DELETE_FILES = 20
 
 local ACCENT = Color3.fromRGB(99, 102, 241)
 local GREEN = Color3.fromRGB(34, 197, 94)
@@ -162,6 +165,11 @@ local lastPortScan = 0
 local pendingWrites = {}
 local pendingRenames = {}
 local pendingDeletes = {}
+-- The path each script was last synced under.  Renaming a folder changes the
+-- path of every script inside it without firing those scripts' own events,
+-- so the flush compares against this map and sends a move instead of a new
+-- file that would leave the old one behind.
+local knownPaths = setmetatable({}, { __mode = "k" })
 local flushScheduled = false
 local movingFromDisk = setmetatable({}, { __mode = "k" })
 local deletingFromDisk = setmetatable({}, { __mode = "k" })
@@ -1675,8 +1683,26 @@ function renderReview()
 		title.TextTruncate = Enum.TextTruncate.AtEnd
 		title.LayoutOrder = 1
 
-		local note = makeLabel(card, "Both sides changed since the last sync.", 12, nil, "dim")
-		note.Size = UDim2.new(1, 0, 0, 16)
+		-- Say which side is a deletion, so "Keep disk" on a deleted file is
+		-- not mistaken for keeping a script.
+		local diskGone = type(item.diskContent) ~= "string"
+		local studioGone = type(item.studioContent) ~= "string"
+		local noteText = "Both sides changed since the last sync."
+		local studioText = "Keep Studio"
+		local diskText = "Keep disk"
+		if diskGone and not studioGone then
+			noteText = "The file was deleted on disk, but the script changed in Studio."
+			diskText = "Delete Studio"
+		elseif studioGone and not diskGone then
+			noteText = "The script was deleted in Studio, but the file changed on disk."
+			studioText = "Delete disk"
+		end
+
+		local note = makeLabel(card, noteText, 12, nil, "dim")
+		note.Size = UDim2.new(1, 0, 0, 0)
+		note.AutomaticSize = Enum.AutomaticSize.Y
+		note.TextWrapped = true
+		note.TextYAlignment = Enum.TextYAlignment.Top
 		note.LayoutOrder = 2
 
 		local row = Instance.new("Frame")
@@ -1686,14 +1712,14 @@ function renderReview()
 		row.Parent = card
 		listLayout(row, Enum.FillDirection.Horizontal, 8)
 
-		local studioButton = makeButton(row, "Keep Studio", "secondary", 13)
+		local studioButton = makeButton(row, studioText, "secondary", 13)
 		studioButton.Size = UDim2.new(0.5, -4, 1, 0)
 		studioButton.LayoutOrder = 1
 		studioButton.MouseButton1Click:Connect(function()
 			resolveConflict(item.path, "studio")
 		end)
 
-		local diskButton = makeButton(row, "Keep disk", "secondary", 13)
+		local diskButton = makeButton(row, diskText, "secondary", 13)
 		diskButton.Size = UDim2.new(0.5, -4, 1, 0)
 		diskButton.LayoutOrder = 2
 		diskButton.MouseButton1Click:Connect(function()
@@ -2084,7 +2110,9 @@ local function tryNearbyPorts()
 	end
 	lastPortScan = now
 
+	local token = syncToken
 	local original = baseUrl
+	local originalAddress = address
 	for offset = 1, 10 do
 		local candidate = port + offset
 		if candidate > 65535 then
@@ -2092,6 +2120,15 @@ local function tryNearbyPorts()
 		end
 		baseUrl = "http://" .. host .. ":" .. candidate
 		local health = request("GET", "/health")
+		if token ~= syncToken or address ~= originalAddress then
+			-- Syncing restarted, or the address was changed, while this probe
+			-- was waiting.  Give the address back unless a newer address owns
+			-- it now.
+			if address == originalAddress then
+				baseUrl = original
+			end
+			return false
+		end
 		if type(health) == "table" and health.authorized == true then
 			address = host .. ":" .. candidate
 			plugin:SetSetting("TetherAddress", address)
@@ -2102,7 +2139,9 @@ local function tryNearbyPorts()
 			return true
 		end
 	end
-	baseUrl = original
+	if address == originalAddress then
+		baseUrl = original
+	end
 	return false
 end
 
@@ -2156,8 +2195,13 @@ local function noteLanguage(script, path)
 end
 
 function applyContent(script, content)
-	-- Disk just won, so cancel any queued Studio -> disk send for this script.
-	pendingWrites[script] = nil
+	if pendingWrites[script] then
+		-- The user edited this script and the change has not been sent yet.
+		-- Replacing it with a disk copy the server compared against the older
+		-- source would silently lose that edit.  Send the edit instead; the
+		-- server turns it into a Review item if the disk also changed.
+		return false
+	end
 	if script.Source == content then
 		return false
 	end
@@ -2292,6 +2336,7 @@ function createFromPath(path, content)
 		keyToScript[key] = newScript
 		keyToPath[key] = path
 	end
+	knownPaths[newScript] = path
 	return newScript
 end
 
@@ -2303,6 +2348,9 @@ function applyDiskFile(path, content)
 		noteLanguage(script, path)
 		local changed = applyContent(script, content)
 		refreshMapping()
+		-- Remember Studio's spelling, not the disk one: ".luau" on disk and
+		-- ".lua" in Studio are the same script, not a move.
+		knownPaths[script] = scriptToPath[script] or path
 		return script, changed
 	end
 	return createFromPath(path, content), true
@@ -2338,13 +2386,44 @@ function renameStudioScript(fromPath, toPath, content)
 		return nil
 	end
 	local stem = segments[#segments]
-	-- The class stays as it is: the kind of script is part of the key, so a
-	-- file that changes from ".lua" to ".server.lua" is a different script,
-	-- not a rename of this one.
-	local encodedStem = scriptFileInfo(stem)
+	local encodedStem, wantedClass = scriptFileInfo(stem)
 	local name = decodeName(encodedStem)
+	if not name then
+		return nil
+	end
+
+	if wantedClass and script.ClassName ~= wantedClass then
+		-- The file changed kind ("Foo.lua" to "Foo.server.lua").  A script's
+		-- class cannot be changed in place, so make the right one; keeping
+		-- the old class would send the wrong kind back to disk.
+		local okSource, source = pcall(function()
+			return script.Source
+		end)
+		if type(content) == "string" and not pendingWrites[script] then
+			-- A queued Studio edit still wins; the server will make a Review
+			-- item if the disk copy changed as well.
+			source = content
+		elseif not okSource or type(source) ~= "string" then
+			return nil
+		end
+		-- Make the right kind first.  If that fails, the old script is still
+		-- there instead of being lost.
+		local replacement = createFromPath(toPath, source)
+		if not replacement then
+			return nil
+		end
+		-- Mark the destroy as Tether's own move, so it is not sent as a delete.
+		deletingFromDisk[script] = true
+		pcall(function()
+			script:Destroy()
+		end)
+		deletingFromDisk[script] = nil
+		refreshMapping()
+		return replacement
+	end
+
 	local parent = ensureContainer(toPath)
-	if not name or not parent then
+	if not parent then
 		return nil
 	end
 
@@ -2359,6 +2438,7 @@ function renameStudioScript(fromPath, toPath, content)
 		return nil
 	end
 	noteLanguage(script, toPath)
+	knownPaths[script] = toPath
 	if type(content) == "string" then
 		applyContent(script, content)
 	end
@@ -2433,6 +2513,7 @@ function connectScript(script)
 		scriptToPath[script] = nil
 		pendingWrites[script] = nil
 		pendingRenames[script] = nil
+		knownPaths[script] = nil
 		for knownPath, value in pairs(pathToScript) do
 			if value == script then
 				pathToScript[knownPath] = nil
@@ -2549,15 +2630,37 @@ local function flushChanges()
 		return
 	end
 
+	-- Renaming a folder changes the path of every script inside it without
+	-- firing those scripts' own events.  Compare with the path the server
+	-- last knew, so the flush sends a move instead of creating a second file
+	-- and leaving the old one behind.
+	for script, before in pairs(knownPaths) do
+		local after = scriptToPath[script]
+		if after and after ~= before and not pendingRenames[script] then
+			pendingRenames[script] = before
+		end
+	end
+
 	-- Deletes go first, so a new script may reuse an old name.
 	local deletes = {}
 	for path in pairs(pendingDeletes) do
 		table.insert(deletes, path)
 	end
-	if #deletes > 0 then
+	if #deletes > BULK_DELETE_FILES then
+		-- Too many to send as an ordinary delete.  Forget the queue and let
+		-- a fresh comparison turn this into one Review question; the scripts
+		-- are already gone in Studio, so the compare still sees them.
+		pendingDeletes = {}
+		initialized = false
+	elseif #deletes > 0 then
 		local result, err, status = request("POST", "/studio-deletes", { paths = deletes })
 		if not result then
-			if status ~= 404 then
+			if status == 409 then
+				-- The server also guards against a large delete.  Forget the
+				-- queue and let its comparison ask the question.
+				pendingDeletes = {}
+				initialized = false
+			elseif status ~= 404 then
 				handleRequestError(err, status)
 				-- Keep the deletes queued and compare everything again.
 				initialized = false
@@ -2617,6 +2720,14 @@ local function flushChanges()
 					end
 				end
 			end
+			for _, move in ipairs(chunk) do
+				if not failedScripts[move.to] and not failedScripts[move.from] then
+					local script = pathToScript[move.to] or findScriptByPath(move.to)
+					if script then
+						knownPaths[script] = scriptToPath[script] or move.to
+					end
+				end
+			end
 			index += 400
 		end
 	end
@@ -2647,6 +2758,9 @@ local function flushChanges()
 		local ok, sent = sendScripts(list, token, serverAddress)
 		if ok then
 			markOnline()
+			for _, script in ipairs(list) do
+				knownPaths[script] = scriptToPath[script]
+			end
 			if sent == 1 then
 				addLog("sent", "Sent", scriptToPath[list[1]])
 			elseif sent > 1 then
@@ -2915,6 +3029,12 @@ local function reconcileOnce()
 			"Too long for a file name: " .. detail
 		)
 	end
+	-- The whole Studio state is known to the server now.  Remember each
+	-- script's path so a later folder rename is seen as a move, not a new file.
+	refreshMapping()
+	for script, path in pairs(scriptToPath) do
+		knownPaths[script] = path
+	end
 	initialized = true
 	return true
 end
@@ -2952,7 +3072,14 @@ function resolveConflict(path, choice)
 			end
 		end
 	end
+	local token = syncToken
+	local serverAddress = baseUrl
 	local result, err, status = request("POST", "/resolve", body)
+	if not stillCurrent(token, serverAddress) then
+		-- Syncing was stopped or the address changed while the server was
+		-- answering.  Applying this to Studio would act on an old session.
+		return
+	end
 	if not result then
 		handleRequestError(err, status)
 		return
@@ -2962,6 +3089,12 @@ function resolveConflict(path, choice)
 		return
 	end
 	if type(result.applyStudio) == "table" then
+		-- The user chose the disk side on purpose, so a Studio edit still
+		-- waiting to be sent must not win over that decision.
+		local script = findScriptByPath(result.applyStudio.path)
+		if script then
+			pendingWrites[script] = nil
+		end
 		applyDiskFile(result.applyStudio.path, result.applyStudio.content)
 	end
 	if type(result.deleteStudio) == "table" then
@@ -2983,12 +3116,18 @@ function decideBulkDelete(remove)
 		return
 	end
 	bulkDelete = nil
+	local token = syncToken
+	local serverAddress = baseUrl
 	local plan, err, status = request("POST", "/reconcile", {
 		files = {},
 		complete = true,
 		confirmDeletes = remove == true,
 		keepDeletes = remove ~= true,
 	})
+	if not stillCurrent(token, serverAddress) then
+		-- A newer session owns the folder now; its own comparison decides.
+		return
+	end
 	if not plan then
 		handleRequestError(err, status)
 		renderReview()
@@ -3075,6 +3214,12 @@ local function applyChanges()
 		end
 		if index % 50 == 0 then
 			task.wait()
+			if not stillCurrent(token, serverAddress) then
+				-- The rest of this page belongs to an old session.  Compare
+				-- everything again in the new one instead of applying it.
+				initialized = false
+				return true, index
+			end
 		end
 	end
 
@@ -3173,6 +3318,7 @@ function startSync()
 	pendingWrites = {}
 	pendingRenames = {}
 	pendingDeletes = {}
+	knownPaths = setmetatable({}, { __mode = "k" })
 	flushScheduled = false
 	ignoreSource = {}
 

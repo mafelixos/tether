@@ -131,8 +131,10 @@ local TETHER_PORT = 34872
 
 - Keep user-facing messages short and calm.
 - Messages inside the Studio window describe what is happening. They never
-  show commands, file paths, ports, or keys.
-- Put the how-to-fix detail in the README or in `tether doctor`.
+  show file paths, ports, or keys.
+- One exception: an update notice may name the command that installs it
+  (`tether update`), so the next step is obvious.
+- Put any other how-to-fix detail in the README or in `tether doctor`.
 
 **Security**
 

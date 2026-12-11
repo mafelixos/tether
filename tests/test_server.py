@@ -66,6 +66,7 @@ class PathTests(unittest.TestCase):
             "trailing.lua.",
             "a\x00.lua",
             "a" * 1025 + ".lua",
+            "a\ud800.lua",  # a lone surrogate cannot be written as UTF-8
             None,
         ]
         for bad in bad_paths:
@@ -144,6 +145,28 @@ class SyncFolderTests(unittest.TestCase):
             self.skipTest("This system doesn't allow a non-UTF-8 file name.")
         self.assertEqual(self.folder.list_files(), [])
 
+    def test_a_case_clash_created_outside_is_seen_by_the_next_listing(self):
+        (self.root / "main.lua").write_text("one\n", encoding="utf-8")
+        self.folder.list_files()  # remember the folder as it is now
+        (self.root / "Main.lua").write_text("two\n", encoding="utf-8")
+        if not (self.root / "main.lua").exists():
+            self.skipTest("This file system ignores case.")
+        with self.assertRaises(NameClash):
+            self.folder.list_files()
+
+    def test_a_case_only_rename_does_not_replace_another_file(self):
+        self.folder.write("foo.lua", "one")
+        if (self.root / "Foo.lua").exists():
+            self.skipTest("This file system ignores case.")
+        # Created outside Tether, after the case index was built.
+        (self.root / "Foo.lua").write_text("two", encoding="utf-8")
+
+        result = self.folder.rename("foo.lua", "Foo.lua")
+
+        self.assertIsNone(result)
+        self.assertEqual((self.root / "foo.lua").read_text(encoding="utf-8"), "one")
+        self.assertEqual((self.root / "Foo.lua").read_text(encoding="utf-8"), "two")
+
 
 class ChangeTrackingTests(unittest.TestCase):
     def setUp(self):
@@ -176,6 +199,23 @@ class ChangeTrackingTests(unittest.TestCase):
         self.assertEqual(self.app.take_changes(), [])
         self.app.scan_once()
         self.assertEqual(self.app.take_changes(), [])
+
+    def test_a_recreated_file_is_sent_again_after_a_delete_is_acknowledged(self):
+        self.app.reconcile([("a.lua", "one")], start=True)
+        (self.root / "a.lua").unlink()
+        self.app.scan_once()
+        page = self.app.changes_since(0)
+        deletes = [item for item in page["changes"] if item.get("kind") == "delete"]
+        self.assertEqual(len(deletes), 1)
+        self.app.acknowledge(page["revision"])
+
+        edit_on_disk(self.root / "a.lua", "one")
+        plan = self.app.reconcile([], start=True)
+
+        # Studio had no copy when the delete was acknowledged, so the file
+        # must be sent again instead of being deleted as an old leftover.
+        self.assertEqual(plan["toStudio"], [{"path": "a.lua", "content": "one"}])
+        self.assertTrue((self.root / "a.lua").exists())
 
 
 class ApiTests(unittest.TestCase):
@@ -286,6 +326,50 @@ class ApiTests(unittest.TestCase):
     def test_incomplete_request_is_rejected(self):
         status, _ = self.call("POST", "/studio-change", {"path": "a.lua"})
         self.assertEqual(status, 400)
+
+    def test_content_that_is_not_utf8_is_a_bad_request(self):
+        status, _ = self.call(
+            "POST", "/studio-change", {"path": "a.lua", "content": "\ud800"}
+        )
+        self.assertEqual(status, 400)
+        self.assertFalse((self.root / "a.lua").exists())
+
+    def test_a_path_that_is_not_utf8_is_a_bad_request(self):
+        status, _ = self.call(
+            "POST", "/studio-change", {"path": "a\ud800.lua", "content": "x"}
+        )
+        self.assertEqual(status, 400)
+
+    def test_one_bad_script_does_not_fail_a_whole_batch(self):
+        status, payload = self.call(
+            "POST",
+            "/studio-changes",
+            {
+                "files": [
+                    {"path": "a.lua", "content": "\ud800"},
+                    {"path": "b.lua", "content": "ok"},
+                ]
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(
+            (self.root / "b.lua").read_text(encoding="utf-8"), "ok"
+        )
+
+    def test_resolving_with_bad_content_is_refused(self):
+        status, payload = self.call(
+            "POST",
+            "/resolve",
+            {"path": "a.lua", "choice": "studio", "content": "\ud800"},
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(payload["ok"])
+
+    def test_more_than_twenty_deletes_at_once_needs_review(self):
+        paths = ["script%02d.lua" % number for number in range(21)]
+        status, _ = self.call("POST", "/studio-deletes", {"paths": paths})
+        self.assertEqual(status, 409)
 
     def test_changes_starts_empty_and_reports_outside_edits(self):
         status, changes = self.call("GET", "/changes")

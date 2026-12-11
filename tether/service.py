@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -203,10 +204,22 @@ def looks_like_tether(pid: int) -> bool:
     program that happened to inherit the number.  When the command line can't
     be read at all, the benefit of the doubt goes to stopping.
     """
-    text = _process_command(pid).lower()
+    text = _process_command(pid).strip()
     if not text:
         return True
-    return "tether" in text
+    # A server is either ``python -m tether run`` or a program called
+    # ``tether`` (or ``tether.exe``) with the ``run`` argument.  Matching a
+    # bare "tether" substring would also match an unrelated path such as
+    # ``~/tether/tool.py`` after the operating system reused the pid.
+    if re.search(r"(?:^|\s)-m\s+tether\s+run(?:\s|$)", text, re.IGNORECASE):
+        return True
+    return bool(
+        re.search(
+            r'(?:^|[\s/\\"])tether(?:\.exe)?(?:"|\s)+run(?:\s|$)',
+            text,
+            re.IGNORECASE,
+        )
+    )
 
 
 def _forget_pid() -> None:

@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tether.server import SyncFolder, TetherApp, content_hash
+from tether.server import NameClash, SyncFolder, TetherApp, content_hash
 
 
 def edit_on_disk(path: Path, text: str) -> None:
@@ -396,6 +396,69 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(len(self.app.events), 1)
         self.assertEqual(self.app.event_bytes, 8)
         self.assertEqual(self.app.floor, 1)
+
+    def test_a_studio_write_does_not_replace_an_unscanned_disk_edit(self):
+        self.sync({"a.server.lua": "one"})
+        edit_on_disk(self.root / "a.server.lua", "disk")
+        # The watcher has not seen this edit yet when Studio writes.
+        self.app.write_file("a.server.lua", "studio")
+
+        self.assertEqual(self.folder.read("a.server.lua"), "disk")
+        plan = self.reconcile({"a.server.lua": "studio"})
+        self.assertEqual(len(plan["review"]), 1)
+        self.assertEqual(plan["review"][0]["diskContent"], "disk")
+        self.assertEqual(plan["review"][0]["studioContent"], "studio")
+
+    def test_a_disk_edit_during_the_compare_is_not_overwritten(self):
+        self.sync({"a.server.lua": "one"})
+        real_list = self.folder.list_files
+
+        def list_then_edit():
+            files = real_list()
+            edit_on_disk(self.root / "a.server.lua", "newer")
+            return files
+
+        with mock.patch.object(self.folder, "list_files", side_effect=list_then_edit):
+            plan = self.reconcile({"a.server.lua": "studio"})
+
+        self.assertEqual(self.folder.read("a.server.lua"), "newer")
+        self.assertEqual(len(plan["review"]), 1)
+        self.assertEqual(plan["review"][0]["diskContent"], "newer")
+        self.assertEqual(plan["review"][0]["studioContent"], "studio")
+
+    def test_a_disk_edit_during_the_compare_is_not_deleted(self):
+        self.sync({"a.server.lua": "one"})
+        real_list = self.folder.list_files
+
+        def list_then_edit():
+            files = real_list()
+            edit_on_disk(self.root / "a.server.lua", "newer")
+            return files
+
+        with mock.patch.object(self.folder, "list_files", side_effect=list_then_edit):
+            plan = self.reconcile({})
+
+        self.assertEqual(self.folder.read("a.server.lua"), "newer")
+        self.assertEqual(len(plan["review"]), 1)
+        self.assertEqual(plan["review"][0]["diskContent"], "newer")
+        self.assertIsNone(plan["review"][0]["studioContent"])
+
+    def test_a_failed_compare_keeps_the_existing_review_items(self):
+        self.sync({"a.server.lua": "one"})
+        self.folder.write("a.server.lua", "disk")
+        self.reconcile({"a.server.lua": "studio"})
+        self.assertEqual(len(self.app.conflicts), 1)
+
+        # A new connection starts with a page, but the folder cannot be
+        # listed.  The old Review item must survive so neither side is freed.
+        with mock.patch.object(
+            self.folder, "list_files", side_effect=NameClash("two names differ only in case")
+        ):
+            plan = self.reconcile({"b.server.lua": "x"})
+
+        self.assertFalse(plan["ok"])
+        self.assertTrue(self.app.conflicts)
+        self.assertTrue(self.app.studio_paths)
 
 
 class ChangeStreamTests(unittest.TestCase):

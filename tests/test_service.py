@@ -1,4 +1,3 @@
-import os
 import subprocess
 import sys
 import time
@@ -55,7 +54,6 @@ class StartDetachedTests(unittest.TestCase):
         self.assertEqual(len(created), 1)
 
 
-@unittest.skipIf(os.name == "nt", "the identity check reads a POSIX command line")
 class StopPidTests(unittest.TestCase):
     def setUp(self):
         self.processes = []
@@ -79,9 +77,12 @@ class StopPidTests(unittest.TestCase):
         self.assertIsNone(process.poll(), "an unrelated process was stopped")
 
     def test_a_tether_process_is_stopped(self):
-        # The command line is what the check looks at, so the extra argument
-        # is enough to make this child look like the server.
-        process = spawn([sys.executable, "-c", "import time; time.sleep(30)", "tether"])
+        # The command line is what the check looks at, so the extra arguments
+        # are enough to make this child look like the server.  A real server
+        # always runs with "run"; a stray "tether" alone is not enough.
+        process = spawn(
+            [sys.executable, "-c", "import time; time.sleep(30)", "tether", "run"]
+        )
         self.processes.append(process)
 
         stopped = service.stop_pid(process.pid, wait_seconds=2.0)
@@ -104,6 +105,24 @@ class StopPidTests(unittest.TestCase):
 
     def test_no_pid_is_not_an_error(self):
         self.assertFalse(service.stop_pid(None))
+
+
+class LooksLikeTetherTests(unittest.TestCase):
+    def check(self, command, expected):
+        with mock.patch.object(service, "_process_command", return_value=command):
+            self.assertEqual(service.looks_like_tether(123), expected)
+
+    def test_a_python_module_server_is_recognised(self):
+        self.check("/usr/bin/python3 -m tether run", True)
+
+    def test_a_standalone_program_is_recognised(self):
+        self.check("/home/user/.local/bin/tether run", True)
+
+    def test_a_path_that_merely_contains_tether_is_not_recognised(self):
+        self.check("/usr/bin/python3 /home/user/tether/tool.py run", False)
+
+    def test_the_name_alone_is_not_enough(self):
+        self.check("/usr/bin/python3 -c import time; time.sleep(30) tether", False)
 
 
 if __name__ == "__main__":

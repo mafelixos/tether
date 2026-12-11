@@ -48,7 +48,14 @@ def create_backup(project: str, folder: Path) -> Tuple[Path, int]:
     count = 0
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
         for dirpath, dirnames, filenames in os.walk(folder, followlinks=False):
-            dirnames[:] = sorted(name for name in dirnames if not name.startswith("."))
+            # Skip only what is never a project: Git's own folder and the
+            # short-lived folders Tether writes while saving a script.  Other
+            # dot-folders can hold scripts and belong in the backup.
+            dirnames[:] = sorted(
+                name
+                for name in dirnames
+                if name != ".git" and not name.startswith(".tether-")
+            )
             for name in sorted(filenames):
                 full = Path(dirpath) / name
                 if not name.lower().endswith((".lua", ".luau")) or full.is_symlink():

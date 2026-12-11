@@ -56,6 +56,27 @@ class BackupTests(unittest.TestCase):
 
         self.assertEqual(count, 0)
 
+    def test_a_hidden_folder_still_gets_backed_up(self):
+        script = self.root / ".config" / "Main.lua"
+        script.parent.mkdir()
+        script.write_text("print('hi')\n", encoding="utf-8")
+
+        target, count = backup.create_backup("Demo", self.root)
+
+        self.assertEqual(count, 1)
+        with zipfile.ZipFile(target) as archive:
+            self.assertEqual(archive.namelist(), [".config/Main.lua"])
+
+    def test_git_and_tether_temp_folders_are_skipped(self):
+        for folder in (".git", ".tether-tmp"):
+            script = self.root / folder / "Old.lua"
+            script.parent.mkdir()
+            script.write_text("old\n", encoding="utf-8")
+
+        _, count = backup.create_backup("Demo", self.root)
+
+        self.assertEqual(count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

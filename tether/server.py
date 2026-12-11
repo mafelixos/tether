@@ -157,6 +157,20 @@ def content_hash(content: str) -> str:
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
+def _encodable(value: str) -> bool:
+    """True when ``value`` has real UTF-8 bytes.
+
+    JSON can carry a lone surrogate.  Python can hold one in a string, but it
+    cannot be written to a file or encoded into a response, so the HTTP
+    endpoints refuse it rather than failing later with a 500.
+    """
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _split_relative(path: str) -> List[str]:
     if not isinstance(path, str) or not path or "\x00" in path:
         raise InvalidPath("That name can't be synced.")
@@ -175,6 +189,10 @@ def _split_relative(path: str) -> List[str]:
         if part != part.rstrip(" ."):
             raise InvalidPath("That name contains an unsupported character.")
         if any(ord(char) < 0x20 or ord(char) == 0x7F for char in part):
+            raise InvalidPath("That name contains an unsupported character.")
+        # JSON can carry lone surrogates.  They are not real characters, cannot
+        # be written as UTF-8, and Path.resolve() would fail on them.
+        if any(0xD800 <= ord(char) <= 0xDFFF for char in part):
             raise InvalidPath("That name contains an unsupported character.")
         if is_reserved(part):
             raise InvalidPath("That name is reserved on Windows.")
@@ -253,9 +271,13 @@ class SyncFolder:
 
     # -- index of names, so Windows/macOS can't silently merge two files --
     def refresh_index(self) -> None:
+        self._set_index(self._walk())
+
+    def _set_index(self, paths: Iterable[str]) -> None:
+        """Rebuild the case index from the paths that were just listed."""
         index: Dict[str, str] = {}
         clash: Optional[Tuple[str, str]] = None
-        for path in self._walk():
+        for path in paths:
             folded = case_key(path)
             if folded in index and index[folded] != path:
                 clash = (index[folded], path)
@@ -302,9 +324,16 @@ class SyncFolder:
 
     # -- reading --
     def list_files(self) -> List[Dict[str, str]]:
+        paths = sorted(self._walk())
+        # Rebuild the index from this very listing.  The watcher runs once a
+        # second, so a case-only collision added just before a reconcile would
+        # otherwise be missing from the cached index and both files would sync.
+        self._set_index(paths)
         self._check_clash()
+        if len(paths) > MAX_FILES:
+            raise TooManyFiles("Too many files.")
         found: List[Dict[str, str]] = []
-        for path in self._walk():
+        for path in paths:
             try:
                 normalised, resolved = safe_path(self.root, path)
                 content = resolved.read_text(encoding="utf-8")
@@ -318,8 +347,9 @@ class SyncFolder:
 
     def list_page(self, offset: int, limit: int, max_bytes: int):
         """One page of files: (files, next offset or None, total)."""
-        self._check_clash()
         paths = sorted(self._walk())
+        self._set_index(paths)
+        self._check_clash()
         if len(paths) > MAX_FILES:
             raise TooManyFiles("Too many files.")
         total = len(paths)
@@ -414,12 +444,25 @@ class SyncFolder:
             return None
         # A name that only changes case is a rename, not a collision.
         same_letters = case_key(old_name) == case_key(new_name)
-        if not same_letters:
+        destination_exists = new_path.exists()
+        same_file = False
+        if destination_exists:
+            try:
+                same_file = old_path.samefile(new_path)
+            except OSError:
+                same_file = False
+        if same_letters:
+            # On Windows and macOS the two names are the same file.  On a
+            # case-sensitive file system they can be two different files, and
+            # this rename must never overwrite the other one.
+            if destination_exists and not same_file:
+                return None
+        else:
             self._ensure_free(new_name, new_path)
-        if new_path.exists() and not same_letters:
-            return None
+            if destination_exists:
+                return None
         new_path.parent.mkdir(parents=True, exist_ok=True)
-        if same_letters and old_name != new_name and new_path.exists():
+        if same_letters and old_name != new_name and destination_exists:
             # Windows and macOS treat the two names as the same file; go
             # through a temporary name so the case really changes.
             temporary = old_path.with_name(old_path.name + ".tether-case")
@@ -763,31 +806,70 @@ class TetherApp:
             return relative
         return known
 
-    def _hold_studio_edit(self, key: Optional[str], path: str, content: str) -> bool:
-        """Keep a Studio edit for a script that is waiting in Review.
+    def _hold_studio_edit(
+        self, key: Optional[str], studio_path: str, disk_path: str, content: str
+    ) -> bool:
+        """Keep a Studio edit for Review instead of writing it to disk.
 
-        Writing it to disk would silently pick Studio's side of the conflict.
-        The Review item is updated instead, so the user still decides.
+        An existing Review item is updated.  A new one is created when the file
+        on disk no longer matches the last agreed content, so an edit the
+        watcher has not seen yet cannot be silently replaced by Studio.
         """
         if not key:
             return False
+        studio_entry = {
+            "path": studio_path,
+            "content": content,
+            "hash": content_hash(content),
+        }
+        try:
+            current = self.folder.read(disk_path)
+        except (InvalidPath, OSError, UnicodeError):
+            current = None
         with self.lock:
             pair = self.conflicts.get(key)
-            if pair is None:
-                return False
-            pair["studio"] = {
-                "path": path,
-                "content": content,
-                "hash": content_hash(content),
+            if pair is not None:
+                pair["studio"] = studio_entry
+                self.studio_paths[key] = studio_path
+                self.studio_contents[key] = content
+                self.pending_studio.pop(key, None)
+                return True
+            base_hash = self.base.get(key)
+            if current is None:
+                if base_hash is None:
+                    return False  # a new script: write it normally
+                disk_entry = None
+            else:
+                if current == content:
+                    return False  # already identical, nothing to decide
+                disk_entry = {
+                    "path": disk_path,
+                    "content": current,
+                    "hash": content_hash(current),
+                }
+                if base_hash is None:
+                    # Nothing has been agreed yet; this Studio write is the
+                    # newer of the two, so let it replace the queued disk copy.
+                    return False
+                if disk_entry["hash"] == base_hash:
+                    return False  # only Studio changed
+            self.conflicts[key] = {
+                "disk": disk_entry,
+                "studio": studio_entry,
             }
-            self.studio_paths[key] = path
+            self.studio_paths[key] = studio_path
             self.studio_contents[key] = content
             self.pending_studio.pop(key, None)
         return True
 
     def write_file(self, relative: str, content: str) -> str:
+        try:
+            content.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            # JSON can carry a lone surrogate, which cannot be written as UTF-8.
+            raise InvalidPath("That content isn't valid.") from exc
         target = self._disk_target(relative)
-        if self._hold_studio_edit(key_of(target), relative, content):
+        if self._hold_studio_edit(key_of(target), relative, target, content):
             return relative
         normalised, resolved, changed = self.folder.write_checked(target, content)
         self._record_write(normalised, resolved, content)
@@ -806,8 +888,16 @@ class TetherApp:
         failures: List[Dict[str, str]] = []
         routes: List[Dict[str, str]] = []
         for relative, content in items:
+            try:
+                content.encode("utf-8")
+            except UnicodeEncodeError:
+                failures.append({
+                    "path": relative,
+                    "error": "That content isn't valid.",
+                })
+                continue
             target = self._disk_target(relative)
-            if self._hold_studio_edit(key_of(target), relative, content):
+            if self._hold_studio_edit(key_of(target), relative, target, content):
                 continue
             try:
                 normalised, resolved, changed = self.folder.write_checked(target, content)
@@ -1146,6 +1236,11 @@ class TetherApp:
                 self._set_base(key, None)
                 if key:
                     with self.lock:
+                        # Studio no longer has this script either, so do not
+                        # keep pretending it does; a later file with the same
+                        # content must be sent to Studio again.
+                        self.studio_paths.pop(key, None)
+                        self.studio_contents.pop(key, None)
                         self.pending_studio.pop(key, None)
             elif kind in ("write", "rename"):
                 # The content the plugin actually applied, not what is on disk
@@ -1341,6 +1436,21 @@ class TetherApp:
         except Exception:
             LOGGER.debug("Could not save the sync state", exc_info=True)
 
+    @staticmethod
+    def _conflict_item(key: str, pair: Dict[str, Optional[Dict[str, str]]]) -> Dict[str, object]:
+        """The Review card for one conflict, whichever sides still exist."""
+        disk = pair.get("disk")
+        studio = pair.get("studio")
+        entry = disk or studio
+        return {
+            "path": entry["path"] if entry else key,
+            "kind": "conflict",
+            "diskPath": disk["path"] if disk else None,
+            "studioPath": studio["path"] if studio else None,
+            "diskContent": disk["content"] if disk else None,
+            "studioContent": studio["content"] if studio else None,
+        }
+
     # -- three-way compare ------------------------------------------------
     def reconcile(
         self,
@@ -1394,7 +1504,12 @@ class TetherApp:
                     "error": "Two Studio scripts would get the same file name.",
                 })
                 continue
-            if len(content.encode("utf-8")) > MAX_CONTENT_BYTES:
+            try:
+                encoded = content.encode("utf-8")
+            except UnicodeEncodeError:
+                errors.append({"path": path, "error": "That content isn't valid."})
+                continue
+            if len(encoded) > MAX_CONTENT_BYTES:
                 errors.append({"path": path, "error": "That script is too large."})
                 continue
             incoming[key] = {
@@ -1404,9 +1519,17 @@ class TetherApp:
             }
 
         # Remember this page of Studio, and build the full picture from the
-        # pages already received during this connection.
+        # pages already received during this connection.  Keep the old maps
+        # until list_files() has succeeded, so a clash cannot leave a Review
+        # item unfrozen.
+        old_conflicts: Optional[Dict[str, object]] = None
+        old_paths: Optional[Dict[str, str]] = None
+        old_contents: Optional[Dict[str, str]] = None
         with self.lock:
             if start:
+                old_conflicts = self.conflicts
+                old_paths = self.studio_paths
+                old_contents = self.studio_contents
                 self.studio_paths = {}
                 self.studio_contents = {}
                 self.conflicts = {}
@@ -1429,7 +1552,12 @@ class TetherApp:
         listed_before = self.folder.snapshot()
         try:
             listed = self.folder.list_files()
-        except NameClash as exc:
+        except (NameClash, TooManyFiles) as exc:
+            if start:
+                with self.lock:
+                    self.conflicts = old_conflicts
+                    self.studio_paths = old_paths
+                    self.studio_contents = old_contents
             return {
                 "ok": False,
                 "error": str(exc),
@@ -1643,16 +1771,7 @@ class TetherApp:
                     forgotten.append(key)
 
         for key, pair in conflicts.items():
-            d, s = pair["disk"], pair["studio"]
-            entry = d or s
-            review.append({
-                "path": entry["path"] if entry else key,
-                "kind": "conflict",
-                "diskPath": d["path"] if d else None,
-                "studioPath": s["path"] if s else None,
-                "diskContent": d["content"] if d else None,
-                "studioContent": s["content"] if s else None,
-            })
+            review.append(self._conflict_item(key, pair))
 
         # A mistake that deletes a whole project should be confirmed first.
         # The rule is a plain count so it is easy to explain: more than
@@ -1679,10 +1798,39 @@ class TetherApp:
             delete_disk = []
             delete_studio = []
 
-        # Apply what the disk side can do without the plugin.
+        # Apply what the disk side can do without the plugin.  The list_files()
+        # read above may be a moment old, so re-read every file just before
+        # touching it.  If it changed, the plan is stale: keep both sides and
+        # let Review settle it instead of deleting the newer edit.
         written = 0
         for disk_entry, studio_entry in to_disk:
             target = disk_entry["path"] if disk_entry else studio_entry["path"]
+            key = key_of(target)
+            try:
+                current = self.folder.read(target)
+            except (InvalidPath, OSError, UnicodeError):
+                current = None
+            expected = disk_entry["hash"] if disk_entry else None
+            current_hash = content_hash(current) if current is not None else None
+            if current is None and expected is not None:
+                pair = {"disk": None, "studio": studio_entry}
+            elif current is not None and expected is None:
+                pair = {
+                    "disk": {"path": target, "content": current, "hash": current_hash},
+                    "studio": studio_entry,
+                }
+            elif current is not None and current_hash != expected:
+                pair = {
+                    "disk": {"path": target, "content": current, "hash": current_hash},
+                    "studio": studio_entry,
+                }
+            else:
+                pair = None
+            if pair is not None:
+                if key:
+                    conflicts[key] = pair
+                    review.append(self._conflict_item(key, pair))
+                continue
             try:
                 normalised, resolved, _ = self.folder.write_checked(
                     target, studio_entry["content"]
@@ -1696,6 +1844,23 @@ class TetherApp:
         removed = 0
         for entry in delete_disk:
             key = key_of(entry["path"])
+            try:
+                current = self.folder.read(entry["path"])
+            except (InvalidPath, OSError, UnicodeError):
+                current = None
+            if current is not None and content_hash(current) != entry["hash"]:
+                pair = {
+                    "disk": {
+                        "path": entry["path"],
+                        "content": current,
+                        "hash": content_hash(current),
+                    },
+                    "studio": None,
+                }
+                if key:
+                    conflicts[key] = pair
+                    review.append(self._conflict_item(key, pair))
+                continue
             if not self.folder.delete(entry["path"]):
                 errors.append({
                     "path": entry["path"],
@@ -1846,6 +2011,10 @@ class TetherApp:
         Studio source with the decision, so an edit made while the Review item
         was waiting is not replaced by an older snapshot.
         """
+        if isinstance(content, str) and not _encodable(content):
+            return {"ok": False, "error": "That content isn't valid."}
+        if not isinstance(path, str) or not _encodable(path):
+            return {"ok": False, "error": "That name isn't valid."}
         key = key_of(path)
         if key is None:
             return {
@@ -2035,7 +2204,12 @@ class TetherHandler(BaseHTTPRequestHandler):
                 body = self._read_json()
                 relative = body.get("path")
                 content = body.get("content")
-                if not isinstance(relative, str) or not isinstance(content, str):
+                if (
+                    not isinstance(relative, str)
+                    or not isinstance(content, str)
+                    or not _encodable(relative)
+                    or not _encodable(content)
+                ):
                     raise _HTTPError(400, "That request isn't valid.")
                 app.write_file(relative, content)
                 self._json(200, {"ok": True})
@@ -2061,6 +2235,8 @@ class TetherHandler(BaseHTTPRequestHandler):
                         not isinstance(entry, dict)
                         or not isinstance(entry.get("from"), str)
                         or not isinstance(entry.get("to"), str)
+                        or not _encodable(entry["from"])
+                        or not _encodable(entry["to"])
                     ):
                         raise _HTTPError(400, "That request isn't valid.")
                     pairs.append((entry["from"], entry["to"]))
@@ -2071,8 +2247,14 @@ class TetherHandler(BaseHTTPRequestHandler):
                 paths = body.get("paths")
                 if not isinstance(paths, list) or len(paths) > MAX_BATCH_FILES:
                     raise _HTTPError(400, "That request isn't valid.")
-                if not all(isinstance(item, str) for item in paths):
+                if not all(isinstance(item, str) and _encodable(item) for item in paths):
                     raise _HTTPError(400, "That request isn't valid.")
+                if len(paths) > BULK_DELETE_FILES:
+                    # A large deletion must become a Review question, even if
+                    # the plugin forgot to hold it back.
+                    raise _HTTPError(
+                        409, "That is too many deletions at once; compare again."
+                    )
                 deleted, failures = app.delete_files(paths)
                 self._json(200, {"ok": not failures, "deleted": deleted, "errors": failures})
             elif method == "POST" and path == "/reconcile":
@@ -2139,6 +2321,7 @@ class TetherHandler(BaseHTTPRequestHandler):
                 not isinstance(entry, dict)
                 or not isinstance(entry.get("path"), str)
                 or not isinstance(entry.get("content"), str)
+                or not _encodable(entry["path"])
             ):
                 raise _HTTPError(400, "That request isn't valid.")
             items.append((entry["path"], entry["content"]))
