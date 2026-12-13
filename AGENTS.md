@@ -96,6 +96,9 @@ Goals, in order: **no bugs**, **very easy to use**, **zero config**.
   overwritten or deleted until the user chooses a side.
 - Keep the plugin Lua 5.1-compatible inside the `-- @names:begin` block; that
   block is also run by `tests/test_names.py`.
+- Keep the `-- @diff:begin` block Lua 5.1-compatible and free of Roblox APIs;
+  `tests/test_diff.py` runs it with a real Lua interpreter. The whole plugin is
+  parsed by `tests/test_plugin_syntax.py`.
 
 ---
 

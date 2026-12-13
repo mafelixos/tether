@@ -136,7 +136,7 @@ local requestTimes = {}
 local throttleLogged = false
 local batchSupported = true
 local activeTab = "sync"
-local serverInfo = { project = "", folder = "", latest = "" }
+local serverInfo = { project = "", folder = "", latest = "", version = "" }
 
 local connections = {}
 local guiConnections = {}
@@ -151,6 +151,15 @@ local createdFromDisk = setmetatable({}, { __mode = "k" })
 -- Three-way sync state
 local lastRevision = 0
 local reviewItems = {}
+-- Review cards remember which diffs the user opened, so a repeated
+-- comparison does not close them.
+local reviewPanels = {}
+-- What the Sync tab says under the status words.
+local syncStats = { total = 0, done = 0, scripts = 0, last = 0 }
+-- Local edits the server has not confirmed yet, keyed by script (writes and
+-- renames) or path (deletes).  The queues above are emptied into a request;
+-- these keys survive a failed one until a full comparison agrees again.
+local unsent = {}
 local bulkDelete = nil
 local skippedScripts = 0
 local skippedNames = {}
@@ -177,6 +186,8 @@ local deletingFromDisk = setmetatable({}, { __mode = "k" })
 local startSync, stopSync, selectTab
 local applyDiskFile, deleteStudioScript, reconcileAll, resolveConflict, decideBulkDelete
 local renderReview
+-- Declared early because the activity feed above their definitions uses them.
+local showToast, copyText, openScriptAt
 
 
 -- Script paths --------------------------------------------------------------
@@ -467,6 +478,141 @@ local function findScriptByPath(path)
 	end
 	return nil
 end
+
+-- Diff preview --------------------------------------------------------------
+-- The Review tab shows a small unified diff, so a conflict can be judged
+-- without opening both copies.  Only changed lines and a little context are
+-- shown, so a large script stays readable.  This block has no Roblox
+-- dependencies; tests/test_diff.py runs it with a plain Lua interpreter.
+
+-- @diff:begin
+local diff = {
+	context = 2, -- unchanged lines kept around a change
+	maxRows = 40, -- rows shown before the middle is folded away
+	lineLimit = 300, -- characters shown from one line
+}
+
+-- Splits text into lines.  Windows and old Mac line endings count as
+-- newlines, and a trailing newline does not make a last, empty line.
+function diff.split(text)
+	local lines = {}
+	if type(text) ~= "string" or text == "" then
+		return lines
+	end
+	text = string.gsub(text, "\r\n", "\n")
+	text = string.gsub(text, "\r", "\n")
+	local start = 1
+	while true do
+		local stop = string.find(text, "\n", start, true)
+		if not stop then
+			table.insert(lines, string.sub(text, start))
+			break
+		end
+		table.insert(lines, string.sub(text, start, stop - 1))
+		start = stop + 1
+	end
+	if #lines > 0 and lines[#lines] == "" and string.sub(text, -1) == "\n" then
+		table.remove(lines)
+	end
+	return lines
+end
+
+-- Makes text safe for a RichText label: code is shown, never interpreted.
+function diff.escape(text)
+	text = string.gsub(tostring(text), "&", "&amp;")
+	text = string.gsub(text, "<", "&lt;")
+	text = string.gsub(text, ">", "&gt;")
+	return text
+end
+
+-- Keeps one very long line from taking over the window.
+function diff.clip(text, limit)
+	limit = limit or diff.lineLimit
+	if #text <= limit then
+		return text
+	end
+	return string.sub(text, 1, limit) .. " ..."
+end
+
+-- Compares two texts and returns { rows, added, removed, hidden }.
+-- A row is { kind = "same", "disk", "studio", or "skip", text = "..." }.
+-- Lines only on disk are "disk" (drawn with "-"); lines only in Studio are
+-- "studio" (drawn with "+"); "skip" carries how many rows were folded away.
+function diff.build(diskText, studioText, context, maxRows)
+	context = context or diff.context
+	maxRows = maxRows or diff.maxRows
+	local disk = diff.split(diskText)
+	local studio = diff.split(studioText)
+
+	-- Equal lines at the top and bottom need no colour, so trim them first.
+	local shortest = math.min(#disk, #studio)
+	local prefix = 0
+	while prefix < shortest and disk[prefix + 1] == studio[prefix + 1] do
+		prefix = prefix + 1
+	end
+	local suffix = 0
+	while suffix < shortest - prefix and disk[#disk - suffix] == studio[#studio - suffix] do
+		suffix = suffix + 1
+	end
+
+	local removed = {}
+	for index = prefix + 1, #disk - suffix do
+		table.insert(removed, disk[index])
+	end
+	local added = {}
+	for index = prefix + 1, #studio - suffix do
+		table.insert(added, studio[index])
+	end
+
+	local rows = {}
+	if #removed == 0 and #added == 0 then
+		return { rows = rows, added = 0, removed = 0, hidden = 0 }
+	end
+
+	for index = math.max(1, prefix - context + 1), prefix do
+		table.insert(rows, { kind = "same", text = disk[index] })
+	end
+
+	local middle = {}
+	for _, text in ipairs(removed) do
+		table.insert(middle, { kind = "disk", text = text })
+	end
+	for _, text in ipairs(added) do
+		table.insert(middle, { kind = "studio", text = text })
+	end
+
+	local hidden = 0
+	local headShown = math.min(prefix, context)
+	local tailShown = math.min(suffix, context)
+	local budget = maxRows - headShown - tailShown
+	if budget < 2 then
+		budget = 2
+	end
+	if #middle > budget then
+		-- Keep the start and the end of the change; fold the rest into one
+		-- "skip" row so the card stays a sensible size.
+		local top = math.ceil(budget / 2)
+		local bottom = budget - top
+		hidden = #middle - top - bottom
+		local kept = {}
+		for index = 1, top do
+			table.insert(kept, middle[index])
+		end
+		table.insert(kept, { kind = "skip", count = hidden })
+		for index = #middle - bottom + 1, #middle do
+			table.insert(kept, middle[index])
+		end
+		middle = kept
+	end
+	for _, row in ipairs(middle) do
+		table.insert(rows, row)
+	end
+	for index = #disk - suffix + 1, #disk - suffix + tailShown do
+		table.insert(rows, { kind = "same", text = disk[index] })
+	end
+	return { rows = rows, added = #added, removed = #removed, hidden = hidden }
+end
+-- @diff:end
 
 -- Theme and widgets ---------------------------------------------------------
 
@@ -1008,10 +1154,18 @@ local function buildUi()
 		detailLabel.TextWrapped = true
 		detailLabel.LayoutOrder = 3
 
+		-- One calm line with progress or the last sync time.
+		local statsLabel = makeLabel(column, "", 12, nil, "dim")
+		statsLabel.Size = UDim2.new(1, 0, 0, 0)
+		statsLabel.AutomaticSize = Enum.AutomaticSize.Y
+		statsLabel.TextXAlignment = Enum.TextXAlignment.Center
+		statsLabel.TextTruncate = Enum.TextTruncate.AtEnd
+		statsLabel.LayoutOrder = 4
+
 		local buttonHolder = Instance.new("Frame")
 		buttonHolder.BackgroundTransparency = 1
 		buttonHolder.Size = UDim2.new(1, 0, 0, 68)
-		buttonHolder.LayoutOrder = 4
+		buttonHolder.LayoutOrder = 5
 		buttonHolder.Parent = column
 
 		local connectButton, connectState = makeButton(buttonHolder, "Connect", "primary", 14)
@@ -1027,6 +1181,7 @@ local function buildUi()
 		ui.glyphParts = parts
 		ui.statusLabel = statusLabel
 		ui.detailLabel = detailLabel
+		ui.statsLabel = statsLabel
 		ui.connectButton = connectButton
 		ui.connectState = connectState
 	end
@@ -1282,6 +1437,30 @@ local function buildUi()
 		updateLabel.AutomaticSize = Enum.AutomaticSize.Y
 		updateLabel.TextWrapped = true
 
+		-- A report is much easier with the facts in one place.
+		local toolsBlock = Instance.new("Frame")
+		toolsBlock.BackgroundTransparency = 1
+		toolsBlock.Size = UDim2.new(1, 0, 0, 0)
+		toolsBlock.AutomaticSize = Enum.AutomaticSize.Y
+		toolsBlock.LayoutOrder = 8
+		toolsBlock.Parent = column
+		listLayout(toolsBlock, Enum.FillDirection.Vertical, 6)
+
+		local toolsNote = makeLabel(
+			toolsBlock,
+			"If something goes wrong, copy this into your bug report.",
+			12,
+			nil,
+			"dim"
+		)
+		toolsNote.Size = UDim2.new(1, 0, 0, 0)
+		toolsNote.AutomaticSize = Enum.AutomaticSize.Y
+		toolsNote.TextWrapped = true
+		toolsNote.TextYAlignment = Enum.TextYAlignment.Top
+
+		local diagnosticsButton = makeButton(toolsBlock, "Copy diagnostics", "secondary", 13)
+		diagnosticsButton.Size = UDim2.new(1, 0, 0, 32)
+
 		ui.addressBox = addressBox
 		ui.addressStroke = addressStroke
 		ui.resetButton = resetButton
@@ -1293,6 +1472,7 @@ local function buildUi()
 		ui.projectFolder = projectFolder
 		ui.updateBlock = updateBlock
 		ui.updateLabel = updateLabel
+		ui.diagnosticsButton = diagnosticsButton
 	end
 
 	-- Toast: bottom-right prompt shown when a server is found
@@ -1376,13 +1556,17 @@ local function buildUi()
 
 		local showDetail = height >= 230
 		ui.detailLabel.Visible = showDetail
+		local showStats = height >= 250
+		ui.showStats = showStats
+		ui.statsLabel.Visible = showStats and ui.statsLabel.Text ~= ""
 		ui.statusLabel.TextSize = width >= 240 and 24 or 20
 
 		local detailHeight = 0
 		if showDetail then
 			detailHeight = width < 240 and 54 or 40
 		end
-		local reserved = 32 + 6 + 68 + 6 + detailHeight + 12
+		local statsHeight = showStats and 18 or 0
+		local reserved = 32 + 6 + 68 + 6 + detailHeight + 12 + statsHeight
 		local holder = math.min(width * 0.8, height - reserved, 230)
 		local ring = holder / 1.36
 
@@ -1479,7 +1663,7 @@ local function renderRow(entry)
 	entry.divider.BackgroundColor3 = palette.border
 end
 
-local function addLog(kind, label, detail)
+local function addLog(kind, label, detail, path)
 	logId += 1
 
 	local row = Instance.new("Frame")
@@ -1505,8 +1689,11 @@ local function addLog(kind, label, detail)
 	dot.Parent = top
 	corner(dot, 3)
 
-	local title = Instance.new("TextLabel")
+	-- A button so a row with a path can be clicked; it looks like a label.
+	local title = Instance.new("TextButton")
+	title.AutoButtonColor = false
 	title.BackgroundTransparency = 1
+	title.BorderSizePixel = 0
 	title.Position = UDim2.fromOffset(16, 0)
 	title.Size = UDim2.new(1, -72, 1, 0)
 	title.Font = Enum.Font.BuilderSansBold
@@ -1566,12 +1753,31 @@ local function addLog(kind, label, detail)
 		time = time,
 		divider = divider,
 		kind = kind,
+		label = label,
+		detail = detail,
+		path = path,
 		stamp = os.time(),
 	}
 	table.insert(logRows, entry)
 	renderRow(entry)
 	time.Text = formatAgo(entry.stamp)
 	row.Parent = ui.logScroll
+
+	if type(path) == "string" and path ~= "" then
+		-- Click opens the script; right-click copies its path instead.
+		connectGui(title.MouseButton1Click, function()
+			openScriptAt(path)
+		end)
+		connectGui(title.MouseButton2Click, function()
+			copyText(path, "Path")
+		end)
+		connectGui(title.MouseEnter, function()
+			title.TextColor3 = palette.accent
+		end)
+		connectGui(title.MouseLeave, function()
+			renderRow(entry)
+		end)
+	end
 
 	if #logRows > 100 then
 		local oldest = table.remove(logRows, 1)
@@ -1589,6 +1795,97 @@ local function clearLog()
 	logId = 0
 	ui.emptyLabel.Visible = true
 	ui.logScroll.CanvasPosition = Vector2.zero
+end
+
+-- Small shared helpers -------------------------------------------------------
+
+-- A clock time for "last sync 12:03".
+local function formatClock(stamp)
+	if not stamp or stamp == 0 then
+		return ""
+	end
+	return os.date("%H:%M", stamp)
+end
+
+-- How many Studio changes the server has not confirmed yet.
+local function unsentCount()
+	local total = 0
+	for _ in pairs(unsent) do
+		total += 1
+	end
+	return total
+end
+
+-- Puts text on the clipboard.  Studio is the only place offering
+-- setclipboard, and it can refuse, so never let a failure break the window.
+function copyText(text, what)
+	if type(text) ~= "string" or text == "" then
+		return false
+	end
+	local ok = pcall(function()
+		setclipboard(text)
+	end)
+	if ok then
+		showToast((what or "Text") .. " copied to the clipboard.")
+	else
+		addLog("error", "Couldn't copy")
+	end
+	return ok
+end
+
+-- Opens the remembered script for a path.  If it is gone, the path is still
+-- useful, so copy it instead of doing nothing.
+function openScriptAt(path)
+	if type(path) ~= "string" or path == "" then
+		return false
+	end
+	local script = findScriptByPath(path)
+	if not script then
+		copyText(path, "Path")
+		return false
+	end
+	local ok = pcall(function()
+		plugin:OpenScript(script)
+	end)
+	if not ok then
+		copyText(path, "Path")
+		return false
+	end
+	return true
+end
+
+local function rgb(color)
+	local function channel(value)
+		local number = math.floor(math.max(0, math.min(1, value)) * 255 + 0.5)
+		return string.format("%02X", number)
+	end
+	return "#" .. channel(color.R) .. channel(color.G) .. channel(color.B)
+end
+
+-- The line under the status words: what Tether is doing right now.
+local function updateStats()
+	local label = ui.statsLabel
+	if not label then
+		return
+	end
+	local text = ""
+	local waiting = unsentCount()
+	if syncing and serverDown and waiting > 0 then
+		text = waiting == 1 and "1 change waiting to send" or (waiting .. " changes waiting to send")
+	elseif syncing and not serverDown and not initialized and syncStats.total > 0 then
+		text = string.format("Comparing %d of %d scripts", syncStats.done, syncStats.total)
+	elseif syncing and not serverDown then
+		local parts = {}
+		if syncStats.scripts > 0 then
+			parts[#parts + 1] = syncStats.scripts == 1 and "1 script" or (syncStats.scripts .. " scripts")
+		end
+		if syncStats.last > 0 then
+			parts[#parts + 1] = "last sync " .. formatClock(syncStats.last)
+		end
+		text = table.concat(parts, " · ")
+	end
+	label.Text = text
+	label.Visible = ui.showStats == true and text ~= ""
 end
 
 -- Review page ---------------------------------------------------------------
@@ -1682,6 +1979,12 @@ function renderReview()
 		title.Size = UDim2.new(1, 0, 0, 20)
 		title.TextTruncate = Enum.TextTruncate.AtEnd
 		title.LayoutOrder = 1
+		if type(item.path) == "string" then
+			-- Right-click copies the path, for pasting into an editor.
+			connectGui(title.MouseButton2Click, function()
+				copyText(name, "Path")
+			end)
+		end
 
 		-- Say which side is a deletion, so "Keep disk" on a deleted file is
 		-- not mistaken for keeping a script.
@@ -1705,10 +2008,96 @@ function renderReview()
 		note.TextYAlignment = Enum.TextYAlignment.Top
 		note.LayoutOrder = 2
 
+		-- A diff needs both sides; a deletion has nothing to compare.
+		local bothSides = type(item.path) == "string" and not diskGone and not studioGone
+		local expanded = bothSides and reviewPanels[item.path] == true
+		if bothSides then
+			local tools = Instance.new("Frame")
+			tools.BackgroundTransparency = 1
+			tools.Size = UDim2.new(1, 0, 0, 28)
+			tools.LayoutOrder = 3
+			tools.Parent = card
+			listLayout(tools, Enum.FillDirection.Horizontal, 8)
+
+			local toggle = makeButton(tools, expanded and "Hide changes" or "Show changes", "ghost", 12)
+			toggle.Size = UDim2.new(0.5, -4, 1, 0)
+			toggle.LayoutOrder = 1
+			toggle.MouseButton1Click:Connect(function()
+				reviewPanels[item.path] = (not reviewPanels[item.path]) or nil
+				renderReview()
+			end)
+
+			local openButton = makeButton(tools, "Open in Studio", "ghost", 12)
+			openButton.Size = UDim2.new(0.5, -4, 1, 0)
+			openButton.LayoutOrder = 2
+			openButton.MouseButton1Click:Connect(function()
+				openScriptAt(item.path)
+			end)
+		end
+
+		if expanded then
+			local panel = Instance.new("Frame")
+			panel.BorderSizePixel = 0
+			panel.Size = UDim2.new(1, 0, 0, 0)
+			panel.AutomaticSize = Enum.AutomaticSize.Y
+			panel.LayoutOrder = 4
+			panel.Parent = card
+			corner(panel, 8)
+			addTheme(panel, "BackgroundColor3", "bg")
+			padding(panel, 8, 8, 8, 8)
+
+			local result = diff.build(item.diskContent, item.studioContent)
+			local dim = rgb(palette.dim)
+			local lines = { '<font color="' .. dim .. '">- disk    + Studio</font>' }
+			if #result.rows == 0 then
+				lines[#lines + 1] = '<font color="' .. dim .. '">The copies are the same.</font>'
+			end
+			for _, row in ipairs(result.rows) do
+				if row.kind == "disk" then
+					lines[#lines + 1] = '<font color="'
+						.. rgb(palette.red)
+						.. '">- '
+						.. diff.escape(diff.clip(row.text))
+						.. "</font>"
+				elseif row.kind == "studio" then
+					lines[#lines + 1] = '<font color="'
+						.. rgb(palette.green)
+						.. '">+ '
+						.. diff.escape(diff.clip(row.text))
+						.. "</font>"
+				elseif row.kind == "skip" then
+					lines[#lines + 1] = '<font color="'
+						.. dim
+						.. '">  ... '
+						.. row.count
+						.. " more lines</font>"
+				else
+					lines[#lines + 1] = '<font color="'
+						.. rgb(palette.sub)
+						.. '">  '
+						.. diff.escape(diff.clip(row.text))
+						.. "</font>"
+				end
+			end
+
+			local code = Instance.new("TextLabel")
+			code.BackgroundTransparency = 1
+			code.Size = UDim2.new(1, 0, 0, 0)
+			code.AutomaticSize = Enum.AutomaticSize.Y
+			code.Font = Enum.Font.Code
+			code.TextSize = 12
+			code.TextXAlignment = Enum.TextXAlignment.Left
+			code.TextYAlignment = Enum.TextYAlignment.Top
+			code.TextWrapped = false
+			code.RichText = true
+			code.Text = table.concat(lines, "\n")
+			code.Parent = panel
+		end
+
 		local row = Instance.new("Frame")
 		row.BackgroundTransparency = 1
 		row.Size = UDim2.new(1, 0, 0, 32)
-		row.LayoutOrder = 3
+		row.LayoutOrder = 5
 		row.Parent = card
 		listLayout(row, Enum.FillDirection.Horizontal, 8)
 
@@ -1796,6 +2185,8 @@ local function updateGui()
 			reviewTab.button.TextColor3 = waiting > 0 and palette.amber or palette.dim
 		end
 	end
+
+	updateStats()
 end
 
 function selectTab(name)
@@ -1826,6 +2217,7 @@ local function applyTheme()
 		renderRow(entry)
 	end
 	selectTab(activeTab)
+	renderReview()
 	updateGui()
 end
 
@@ -1833,7 +2225,7 @@ end
 
 local toastShown = false
 
-local function showToast(message)
+function showToast(message)
 	local toast = ui.toast
 	ui.toastMessage.Text = message
 	toast.Visible = true
@@ -1994,7 +2386,7 @@ end
 
 -- Remembers the project name and folder the server reports (if it does).
 local function storeInfo(health)
-	local project, folder, latest = "", "", ""
+	local project, folder, latest, version = "", "", "", ""
 	if type(health) == "table" then
 		if type(health.project) == "string" then
 			project = health.project
@@ -2005,10 +2397,14 @@ local function storeInfo(health)
 		if type(health.latest) == "string" then
 			latest = health.latest
 		end
+		if type(health.version) == "string" then
+			version = health.version
+		end
 	end
 	serverInfo.project = project
 	serverInfo.folder = folder
 	serverInfo.latest = latest
+	serverInfo.version = version
 end
 
 local function refreshInfo()
@@ -2476,6 +2872,7 @@ function connectScript(script)
 				if after and after ~= before then
 					if not pendingRenames[script] then
 						pendingRenames[script] = before
+						unsent[script] = true
 					end
 					scheduleFlush()
 				elseif not after then
@@ -2487,7 +2884,8 @@ function connectScript(script)
 					addLog(
 						"info",
 						"Left on disk",
-						before .. " (moved outside the synced services)"
+						before .. " (moved outside the synced services)",
+						before
 					)
 				end
 			end
@@ -2507,6 +2905,7 @@ function connectScript(script)
 		local path = scriptToPath[script]
 		if syncing and path and not deletingFromDisk[script] then
 			pendingDeletes[path] = true
+			unsent[path] = true
 			scheduleFlush()
 		end
 		scriptConnections[script] = nil
@@ -2629,6 +3028,9 @@ local function flushChanges()
 	if not stillCurrent(token, serverAddress) then
 		return
 	end
+	-- Every local edit this flush takes should come off the "waiting" list
+	-- when it finishes; edits made while it runs stay listed.
+	local settled = true
 
 	-- Renaming a folder changes the path of every script inside it without
 	-- firing those scripts' own events.  Compare with the path the server
@@ -2638,7 +3040,12 @@ local function flushChanges()
 		local after = scriptToPath[script]
 		if after and after ~= before and not pendingRenames[script] then
 			pendingRenames[script] = before
+			unsent[script] = true
 		end
+	end
+	local carried = {}
+	for key in pairs(unsent) do
+		carried[key] = true
 	end
 
 	-- Deletes go first, so a new script may reuse an old name.
@@ -2651,6 +3058,7 @@ local function flushChanges()
 		-- a fresh comparison turn this into one Review question; the scripts
 		-- are already gone in Studio, so the compare still sees them.
 		pendingDeletes = {}
+		settled = false
 		initialized = false
 	elseif #deletes > 0 then
 		local result, err, status = request("POST", "/studio-deletes", { paths = deletes })
@@ -2659,10 +3067,12 @@ local function flushChanges()
 				-- The server also guards against a large delete.  Forget the
 				-- queue and let its comparison ask the question.
 				pendingDeletes = {}
+				settled = false
 				initialized = false
 			elseif status ~= 404 then
 				handleRequestError(err, status)
 				-- Keep the deletes queued and compare everything again.
+				settled = false
 				initialized = false
 			else
 				for _, path in ipairs(deletes) do
@@ -2675,7 +3085,13 @@ local function flushChanges()
 			end
 			reportFailure(result.errors, "Couldn't remove a file")
 			if tonumber(result.deleted) and tonumber(result.deleted) > 0 then
-				addLog("sent", "Removed", result.deleted == 1 and deletes[1] or (result.deleted .. " files"))
+				local removed = tonumber(result.deleted)
+				addLog(
+					"sent",
+					"Removed",
+					removed == 1 and deletes[1] or (removed .. " files"),
+					removed == 1 and deletes[1] or nil
+				)
 			end
 		end
 	end
@@ -2708,6 +3124,7 @@ local function flushChanges()
 				if status ~= 404 then
 					handleRequestError(err, status)
 					-- The rename is still visible in Studio; compare again.
+					settled = false
 					initialized = false
 				end
 				break
@@ -2762,15 +3179,24 @@ local function flushChanges()
 				knownPaths[script] = scriptToPath[script]
 			end
 			if sent == 1 then
-				addLog("sent", "Sent", scriptToPath[list[1]])
+				addLog("sent", "Sent", scriptToPath[list[1]], scriptToPath[list[1]])
 			elseif sent > 1 then
 				addLog("sent", "Sent", sent .. " scripts")
 			end
 		else
 			-- The source is still in Studio; compare everything again so the
 			-- edit is not left waiting for a retry that never comes.
+			settled = false
 			initialized = false
 		end
+	end
+
+	if settled then
+		-- Everything this flush handled is on the server now.
+		for key in pairs(carried) do
+			unsent[key] = nil
+		end
+		syncStats.last = os.time()
 	end
 
 	-- A delete that was queued by a failed rename goes out now.
@@ -2800,6 +3226,7 @@ end
 
 function queueSend(script)
 	pendingWrites[script] = true
+	unsent[script] = true
 	scheduleFlush()
 end
 
@@ -2893,7 +3320,7 @@ local function applyPlan(plan)
 					-- Keep the real extension (.luau) when the disk file uses it.
 					local diskPath = type(plan.paths) == "table" and plan.paths[move.to] or nil
 					noteLanguage(movedScript, diskPath)
-					addLog("received", "Moved", move.from .. " -> " .. move.to)
+					addLog("received", "Moved", move.from .. " -> " .. move.to, move.to)
 				end
 			end
 		end
@@ -2907,7 +3334,7 @@ local function applyPlan(plan)
 			then
 				local script = applyDiskFile(entry.path, entry.content)
 				if script then
-					addLog("received", "Received", entry.path)
+					addLog("received", "Received", entry.path, entry.path)
 				end
 			end
 		end
@@ -2916,7 +3343,7 @@ local function applyPlan(plan)
 	if type(plan.deleteStudio) == "table" then
 		for _, path in ipairs(plan.deleteStudio) do
 			if type(path) == "string" and deleteStudioScript(path) then
-				addLog("received", "Removed", path)
+				addLog("received", "Removed", path, path)
 			end
 		end
 	end
@@ -2950,6 +3377,10 @@ local function reconcileOnce()
 	connectExistingScripts()
 	local files = collectStudioFiles()
 	local total = #files
+	syncStats.total = total
+	syncStats.done = 0
+	syncStats.scripts = total
+	updateGui()
 	local index = 1
 	local first = true
 	local last = total == 0
@@ -2970,6 +3401,9 @@ local function reconcileOnce()
 			index += 1
 		end
 		last = index > total
+
+		syncStats.done = math.min(index - 1, total)
+		updateGui()
 
 		if not stillCurrent(token, serverAddress) then
 			-- Syncing was stopped or restarted; leave the newer pass alone.
@@ -3014,6 +3448,19 @@ local function reconcileOnce()
 		task.wait()
 	until last
 
+	-- Cards that are gone no longer need a remembered diff.
+	local openCards = {}
+	for _, item in ipairs(reviewItems) do
+		if type(item.path) == "string" then
+			openCards[item.path] = true
+		end
+	end
+	for path in pairs(reviewPanels) do
+		if not openCards[path] then
+			reviewPanels[path] = nil
+		end
+	end
+
 	if skippedScripts > 0 then
 		local shown = {}
 		for index = 1, math.min(#skippedNames, 5) do
@@ -3035,6 +3482,9 @@ local function reconcileOnce()
 	for script, path in pairs(scriptToPath) do
 		knownPaths[script] = path
 	end
+	syncStats.done = total
+	unsent = {}
+	syncStats.last = os.time()
 	initialized = true
 	return true
 end
@@ -3107,8 +3557,9 @@ function resolveConflict(path, choice)
 			table.remove(reviewItems, index)
 		end
 	end
+	reviewPanels[path] = nil
 	renderReview()
-	addLog("success", choice == "studio" and "Kept Studio" or "Kept disk", path)
+	addLog("success", choice == "studio" and "Kept Studio" or "Kept disk", path, path)
 end
 
 function decideBulkDelete(remove)
@@ -3142,6 +3593,7 @@ function decideBulkDelete(remove)
 	end
 	applyPlan(plan)
 	addLog("info", remove and "Deleted both ways" or "Kept both sides")
+	unsent = {}
 end
 
 local function applyChanges()
@@ -3190,14 +3642,14 @@ local function applyChanges()
 		if type(change) == "table" then
 			if change.kind == "delete" and type(change.path) == "string" then
 				if deleteStudioScript(change.path) then
-					addLog("received", "Removed", change.path)
+					addLog("received", "Removed", change.path, change.path)
 				end
 			elseif change.kind == "rename"
 				and type(change.from) == "string"
 				and type(change.to) == "string"
 			then
 				if renameStudioScript(change.from, change.to, change.content) then
-					addLog("received", "Renamed", change.to)
+					addLog("received", "Renamed", change.to, change.to)
 				else
 					failed += 1
 					addLog("error", "Couldn't rename", change.to)
@@ -3205,10 +3657,10 @@ local function applyChanges()
 			elseif type(change.path) == "string" and type(change.content) == "string" then
 				local script = applyDiskFile(change.path, change.content)
 				if script then
-					addLog("received", "Received", change.path)
+					addLog("received", "Received", change.path, change.path)
 				else
 					failed += 1
-					addLog("error", "Couldn't update", change.path)
+					addLog("error", "Couldn't update", change.path, change.path)
 				end
 			end
 		end
@@ -3236,6 +3688,11 @@ local function applyChanges()
 		-- instead of acknowledging the old revision to the new server.
 		initialized = false
 		return true, #changes
+	end
+
+	-- Studio now matches the server's copy of these scripts.
+	if #changes > 0 then
+		syncStats.last = os.time()
 	end
 
 	local revision = tonumber(data.revision)
@@ -3309,6 +3766,11 @@ function startSync()
 	lastRevision = 0
 	serverEpoch = nil
 	reviewItems = {}
+	reviewPanels = {}
+	syncStats.total = 0
+	syncStats.done = 0
+	syncStats.scripts = 0
+	unsent = {}
 	bulkDelete = nil
 	reviewNoticeShown = false
 	skippedScripts = 0
@@ -3363,10 +3825,12 @@ function stopSync()
 	flushScheduled = false
 	ignoreSource = {}
 	initialized = false
+	unsent = {}
 	linkState = nil
 	problem = nil
 	lastRevision = 0
 	reviewItems = {}
+	reviewPanels = {}
 	bulkDelete = nil
 	renderReview()
 	updateGui()
@@ -3424,6 +3888,60 @@ end
 
 -- Wiring --------------------------------------------------------------------
 
+-- Everything a bug report needs, except the access key.
+local function diagnosticsText()
+	local lines = {}
+	local function add(text)
+		lines[#lines + 1] = text
+	end
+
+	local placeName, placeId = "unknown", "?"
+	local okName, name = pcall(function()
+		return game.Name
+	end)
+	if okName and type(name) == "string" then
+		placeName = name
+	end
+	local okId, id = pcall(function()
+		return game.PlaceId
+	end)
+	if okId and id ~= nil then
+		placeId = tostring(id)
+	end
+
+	add("Tether diagnostics")
+	add("Plugin: v" .. TETHER_VERSION)
+	add("Server: " .. (serverInfo.version ~= "" and ("v" .. serverInfo.version) or "unknown"))
+	add("Address: " .. address)
+	add("State: " .. tostring(linkState or "off"))
+	add("Syncing: " .. tostring(syncing))
+	add("Project: " .. (serverInfo.project ~= "" and serverInfo.project or "(none)"))
+	add("Folder: " .. (serverInfo.folder ~= "" and serverInfo.folder or "(unknown)"))
+	add("Place: " .. placeName .. " (" .. placeId .. ")")
+	add("Waiting to send: " .. unsentCount())
+	add("Needs review: " .. reviewCount())
+	add("")
+	add("Recent activity")
+
+	local shown = 0
+	for index = #logRows, 1, -1 do
+		if shown >= 15 then
+			break
+		end
+		local entry = logRows[index]
+		local line = formatClock(entry.stamp) .. "  " .. tostring(entry.label or entry.kind)
+		if type(entry.detail) == "string" and entry.detail ~= "" then
+			line = line .. " - " .. entry.detail
+		end
+		add(line)
+		shown += 1
+	end
+	if shown == 0 then
+		add("(nothing yet)")
+	end
+	return table.concat(lines, "\n")
+end
+
 connectGui(studio.ThemeChanged, applyTheme)
 
 connectGui(ui.connectButton.MouseButton1Click, function()
@@ -3443,6 +3961,10 @@ connectGui(ui.syncAllButton.MouseButton1Click, function()
 end)
 
 connectGui(ui.clearButton.MouseButton1Click, clearLog)
+
+connectGui(ui.diagnosticsButton.MouseButton1Click, function()
+	copyText(diagnosticsText(), "Diagnostics")
+end)
 
 connectGui(ui.projectPill.MouseButton1Click, function()
 	selectTab("settings")

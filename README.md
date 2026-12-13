@@ -246,12 +246,23 @@ and follows the Studio theme.
 
 - **Sync** shows the connection state as a colored ring (green when connected,
   amber while connecting, red when something is wrong, gray when off) with a
-  single button to connect or disconnect.
-- **Activity** lists scripts sent and received, newest first. Sync all sends
-  every script in Studio again, and Clear empties the list.
+  single button to connect or disconnect. A line under the state shows what is
+  happening: progress while a large project is compared ("Comparing 1,240 of
+  4,000 scripts"), how many edits are waiting to be sent while the server is
+  off, or the script count and the time of the last sync.
+- **Review** holds the changes Tether will not make on its own. **Show changes**
+  compares the two copies in place (`-` for the file on disk, `+` for the
+  script in Studio), capped for long scripts, and **Open in Studio** goes to the
+  script. Right-click a path to copy it.
+- **Activity** lists scripts sent and received, newest first. Click an entry to
+  open that script in Studio, or right-click it to copy the path. Sync all
+  sends every script in Studio again, and Clear empties the list.
 - **Settings** contains the server address, the access key (shown only for an
   address other than this computer), the Connect prompt and Reconnect on
-  launch switches, and the active project.
+  launch switches, and the active project. **Copy diagnostics** puts the plugin
+  and server versions, address, state, project, place, queue and the last few
+  activity lines on the clipboard for a bug report. The access key is never
+  included.
 
 When the plugin finds a running server and is not connected, it offers to
 connect with a card in the corner of the window. Studio does not allow plugins
@@ -338,7 +349,8 @@ A plain `.lua` file is always a `ModuleScript`. Rename it to `.server.lua` for a
 Both sides changed the same script since the last sync, or opening the project
 would delete a large number of scripts. Tether never guesses: choose **Keep
 Studio** or **Keep disk** for a conflict, and confirm or cancel the deletion
-for a large clean-up. The sync carries on by itself afterwards.
+for a large clean-up. **Show changes** shows what differs before you decide.
+The sync carries on by itself afterwards.
 
 ### A script has a strange name on disk
 
