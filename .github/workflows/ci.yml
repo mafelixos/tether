@@ -30,6 +30,8 @@ jobs:
         run: brew install lua
       - name: Install Lua (Windows)
         if: runner.os == 'Windows'
-        run: choco install lua -y
+        uses: leafo/gh-actions-lua@v10
+        with:
+          luaVersion: "5.1"
       - name: Test
         run: python tests/run.py

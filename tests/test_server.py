@@ -139,10 +139,10 @@ class SyncFolderTests(unittest.TestCase):
             self.folder.write("a.lua", "\ud800")
 
     def test_skips_a_file_name_that_is_not_utf8(self):
-        name = os.fsdecode(b"caf\xe9.lua")
         try:
+            name = os.fsdecode(b"caf\xe9.lua")
             (self.root / name).write_text("x", encoding="utf-8")
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             self.skipTest("This system doesn't allow a non-UTF-8 file name.")
         self.assertEqual(self.folder.list_files(), [])
 

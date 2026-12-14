@@ -88,7 +88,10 @@ class StopPidTests(unittest.TestCase):
         stopped = service.stop_pid(process.pid, wait_seconds=2.0)
 
         self.assertTrue(stopped)
-        self.assertIsNotNone(process.poll())
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.fail("still running after stop_pid said it stopped")
 
     def test_a_stale_pid_file_is_cleared(self):
         process = subprocess.Popen(
