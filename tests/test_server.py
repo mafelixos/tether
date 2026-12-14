@@ -7,6 +7,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 from tether.server import (
     MAX_CONTENT_BYTES,
@@ -298,6 +299,32 @@ class ApiTests(unittest.TestCase):
     def test_unknown_route(self):
         status, _ = self.call("GET", "/nothing-here")
         self.assertEqual(status, 404)
+
+    def test_backup_needs_the_token(self):
+        status, _ = self.call("POST", "/backup", {}, token=None)
+        self.assertEqual(status, 401)
+
+    def test_backup_zips_the_project_scripts(self):
+        (self.root / "Main.lua").write_text("print('hi')\n", encoding="utf-8")
+        data = self.root / "data"
+        with mock.patch.dict(os.environ, {"TETHER_DATA_DIR": str(data)}):
+            status, payload = self.call("POST", "/backup", {})
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["files"], 1)
+        self.assertTrue(payload["file"].endswith(".zip"))
+        zips = list(data.rglob("*.zip"))
+        self.assertEqual(len(zips), 1)
+        self.assertEqual(zips[0].name, payload["file"])
+
+    def test_backup_of_an_empty_project_says_so(self):
+        data = self.root / "data"
+        with mock.patch.dict(os.environ, {"TETHER_DATA_DIR": str(data)}):
+            status, payload = self.call("POST", "/backup", {})
+        self.assertEqual(status, 200)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["files"], 0)
+        self.assertEqual(payload["file"], "")
 
     def test_studio_change_then_files(self):
         status, payload = self.call(

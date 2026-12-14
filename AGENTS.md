@@ -35,6 +35,7 @@ Goals, in order: **no bugs**, **very easy to use**, **zero config**.
   | `POST` | `/changes/ack` | Body `{"revision"}`, forgets everything up to it |
   | `POST` | `/reconcile` | Three-way compare, see below |
   | `POST` | `/resolve` | Body `{"path", "choice", "content"?}`, settles one conflict |
+  | `POST` | `/backup` | Zips the active project's scripts; manual only, never automatic |
   | `POST` | `/shutdown` | Stop gracefully, saving state first |
 
 - Detect disk changes with a background thread that checks modified times

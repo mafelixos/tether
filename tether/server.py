@@ -613,6 +613,19 @@ class TetherApp:
         self._load_base()
         self._prime_disk()
 
+    def backup_now(self) -> Dict[str, object]:
+        """Zip the active project's scripts, the same as ``tether backup``."""
+        from . import backup
+
+        label = self.project or self.folder.root.name or "default"
+        target, count = backup.create_backup(label, self.folder.root)
+        return {
+            "ok": count > 0,
+            "project": label,
+            "files": count,
+            "file": target.name if count else "",
+        }
+
     def check_for_update(self) -> None:
         """Ask GitHub once whether a newer release exists. Best effort."""
         try:
@@ -2279,6 +2292,16 @@ class TetherHandler(BaseHTTPRequestHandler):
                     excluded=excluded,
                 )
                 self._json(200, plan)
+            elif method == "POST" and path == "/backup":
+                # Manual only, from the plugin's Settings or Review tab.
+                # The body carries nothing; it is read to keep the
+                # connection's framing simple.
+                self._read_json()
+                try:
+                    payload = app.backup_now()
+                except OSError:
+                    raise _HTTPError(500, "Couldn't create the backup.")
+                self._json(200, payload)
             elif method == "POST" and path == "/resolve":
                 body = self._read_json()
                 review_path = body.get("path")

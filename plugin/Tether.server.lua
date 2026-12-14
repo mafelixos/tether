@@ -187,7 +187,7 @@ local startSync, stopSync, selectTab
 local applyDiskFile, deleteStudioScript, reconcileAll, resolveConflict, decideBulkDelete
 local renderReview
 -- Declared early because the activity feed above their definitions uses them.
-local showToast, copyText, openScriptAt
+local showToast, copyText, openScriptAt, backupNow
 
 
 -- Script paths --------------------------------------------------------------
@@ -1458,6 +1458,9 @@ local function buildUi()
 		toolsNote.TextWrapped = true
 		toolsNote.TextYAlignment = Enum.TextYAlignment.Top
 
+		local backupButton = makeButton(toolsBlock, "Back up now", "secondary", 13)
+		backupButton.Size = UDim2.new(1, 0, 0, 32)
+
 		local diagnosticsButton = makeButton(toolsBlock, "Copy diagnostics", "secondary", 13)
 		diagnosticsButton.Size = UDim2.new(1, 0, 0, 32)
 
@@ -1472,6 +1475,7 @@ local function buildUi()
 		ui.projectFolder = projectFolder
 		ui.updateBlock = updateBlock
 		ui.updateLabel = updateLabel
+		ui.backupButton = backupButton
 		ui.diagnosticsButton = diagnosticsButton
 	end
 
@@ -1942,11 +1946,34 @@ function renderReview()
 		body.TextWrapped = true
 		body.TextYAlignment = Enum.TextYAlignment.Top
 		body.LayoutOrder = 2
+		if type(bulkDelete.backedUp) == "string" and bulkDelete.backedUp ~= "" then
+			body.Text = body.Text .. "\nBacked up first: " .. bulkDelete.backedUp .. "."
+		end
+
+		-- A backup of the disk files is one click away; deleting stays a
+		-- separate, deliberate click afterwards.
+		local backedUp = type(bulkDelete.backedUp) == "string" and bulkDelete.backedUp ~= ""
+		local backupButton = makeButton(
+			card,
+			backedUp and "Backed up" or "Back up first",
+			"ghost",
+			12
+		)
+		backupButton.Size = UDim2.new(1, 0, 0, 28)
+		backupButton.LayoutOrder = 3
+		backupButton.MouseButton1Click:Connect(function()
+			backupNow(function(result)
+				if result and bulkDelete then
+					bulkDelete.backedUp = result.file or ""
+					renderReview()
+				end
+			end)
+		end)
 
 		local row = Instance.new("Frame")
 		row.BackgroundTransparency = 1
 		row.Size = UDim2.new(1, 0, 0, 32)
-		row.LayoutOrder = 3
+		row.LayoutOrder = 4
 		row.Parent = card
 		listLayout(row, Enum.FillDirection.Horizontal, 8)
 
@@ -2475,6 +2502,39 @@ local function handleRequestError(err, status)
 	else
 		setLink(kind)
 	end
+end
+
+-- Asks the server to zip the project's scripts (the same backup the
+-- ``tether backup`` command makes).  Manual only: nothing backs up on its
+-- own, and a backup never deletes anything.  ``done`` gets the server's
+-- answer, or nil when the backup could not be made.
+function backupNow(done)
+	local result, err, status = request("POST", "/backup", {})
+	if not result then
+		handleRequestError(err, status)
+		addLog("error", "Couldn't back up")
+		if done then
+			done(nil)
+		end
+		return false
+	end
+	local files = tonumber(result.files) or 0
+	if files == 0 then
+		addLog("info", "No scripts to back up")
+	else
+		local detail = type(result.file) == "string" and result.file ~= "" and result.file or nil
+		addLog("success", "Backed up", detail)
+		showToast(
+			"Backup created: "
+				.. files
+				.. (files == 1 and " script" or " scripts")
+				.. "."
+		)
+	end
+	if done then
+		done(result)
+	end
+	return true
 end
 
 -- Syncing scripts -----------------------------------------------------------
@@ -3964,6 +4024,10 @@ connectGui(ui.clearButton.MouseButton1Click, clearLog)
 
 connectGui(ui.diagnosticsButton.MouseButton1Click, function()
 	copyText(diagnosticsText(), "Diagnostics")
+end)
+
+connectGui(ui.backupButton.MouseButton1Click, function()
+	backupNow()
 end)
 
 connectGui(ui.projectPill.MouseButton1Click, function()

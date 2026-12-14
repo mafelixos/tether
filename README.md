@@ -159,7 +159,9 @@ affects more than 20 scripts, it asks first like any other large delete.
 Deleting a lot at once takes a deliberate click. When opening a project would
 remove more than 20 scripts, Tether asks first and shows how many files are
 involved, so a half-finished folder or the wrong project cannot empty your
-Studio place. Run `tether backup` before a large clean-up if you are unsure.
+Studio place. Run `tether backup` before a large clean-up if you are unsure, or
+use **Back up first** on the question itself, or **Back up now** in Settings.
+Backups are always made by hand; Tether never backs up on its own.
 
 ### Large projects
 
@@ -253,7 +255,8 @@ and follows the Studio theme.
 - **Review** holds the changes Tether will not make on its own. **Show changes**
   compares the two copies in place (`-` for the file on disk, `+` for the
   script in Studio), capped for long scripts, and **Open in Studio** goes to the
-  script. Right-click a path to copy it.
+  script. Right-click a path to copy it. On a large-deletion question,
+  **Back up first** zips the project's files before you choose.
 - **Activity** lists scripts sent and received, newest first. Click an entry to
   open that script in Studio, or right-click it to copy the path. Sync all
   sends every script in Studio again, and Clear empties the list.
@@ -262,7 +265,7 @@ and follows the Studio theme.
   launch switches, and the active project. **Copy diagnostics** puts the plugin
   and server versions, address, state, project, place, queue and the last few
   activity lines on the clipboard for a bug report. The access key is never
-  included.
+  included. **Back up now** makes the same zip backup as `tether backup`.
 
 When the plugin finds a running server and is not connected, it offers to
 connect with a card in the corner of the window. Studio does not allow plugins
