@@ -17,7 +17,6 @@ from tether.server import (
     TetherApp,
     TetherHTTPServer,
     TooManyFiles,
-    place_key_of,
     safe_path,
 )
 
@@ -220,23 +219,6 @@ class ChangeTrackingTests(unittest.TestCase):
         self.assertTrue((self.root / "a.lua").exists())
 
 
-class PlaceKeyTests(unittest.TestCase):
-    def test_a_saved_place_uses_its_id(self):
-        self.assertEqual(place_key_of(12345, "Anything"), "id:12345")
-
-    def test_an_unsaved_place_uses_its_name(self):
-        self.assertEqual(place_key_of(0, "  My Place  "), "name:My Place")
-
-    def test_an_unknown_place_has_no_key(self):
-        self.assertEqual(place_key_of(0, ""), "")
-        self.assertEqual(place_key_of(None, None), "")
-
-    def test_a_text_id_and_garbage_are_handled(self):
-        self.assertEqual(place_key_of("777", ""), "id:777")
-        self.assertEqual(place_key_of("nope", "Named"), "name:Named")
-        self.assertEqual(place_key_of(True, ""), "")
-
-
 class ApiTests(unittest.TestCase):
     TOKEN = "test-token-123"
 
@@ -340,29 +322,28 @@ class ApiTests(unittest.TestCase):
         body.update(extra)
         return self.call("POST", "/reconcile", body)
 
-    def test_the_first_place_binds_and_the_same_place_is_fine(self):
-        status, _ = self.reconcile(placeId=111, placeName="One")
+    def test_reconcile_asks_about_a_different_place(self):
+        status, payload = self.reconcile(place={"id": "111", "name": "Obby"})
         self.assertEqual(status, 200)
-        status, _ = self.reconcile(placeId=111, placeName="One")
+        self.assertNotIn("placeChanged", payload)
+        status, payload = self.reconcile(place={"id": 222, "name": "TestPlace"})
         self.assertEqual(status, 200)
-
-    def test_a_different_place_is_refused(self):
-        status, _ = self.reconcile(placeId=111)
-        self.assertEqual(status, 200)
-        status, payload = self.reconcile(placeId=222)
-        self.assertEqual(status, 409)
-        self.assertIn("place", payload["error"].lower())
+        self.assertEqual(payload["placeChanged"]["stored"], {"id": 111, "name": "Obby"})
+        self.assertEqual(payload["placeChanged"]["current"], {"id": 222, "name": "TestPlace"})
+        self.assertEqual(payload["place"], {"id": 111, "name": "Obby"})
 
     def test_no_place_named_means_no_guard(self):
-        status, _ = self.reconcile(placeId=111)
+        status, _ = self.reconcile(place={"id": 111, "name": "Obby"})
         self.assertEqual(status, 200)
         status, _ = self.reconcile()
         self.assertEqual(status, 200)
 
-    def test_health_names_the_bound_place(self):
-        self.reconcile(placeId=4242)
+    def test_health_names_the_stored_place_only_when_authorized(self):
+        self.reconcile(place={"id": 4242, "name": "Obby"})
         _, payload = self.call("GET", "/health")
-        self.assertEqual(payload["place"], "4242")
+        self.assertEqual(payload["place"], "Obby")
+        _, payload = self.call("GET", "/health", token=None)
+        self.assertNotIn("place", payload)
 
     def test_a_stale_epoch_is_refused(self):
         status, payload = self.reconcile(epoch="not-this-run")

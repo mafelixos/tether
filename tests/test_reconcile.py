@@ -559,5 +559,98 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(writes, [])
 
 
+class PlaceGuardTests(unittest.TestCase):
+    """The folder remembers the place it was last synced with."""
+
+    OBBU = {"id": 111, "name": "Obby"}
+    OTHER = {"id": 222, "name": "TestPlace"}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.folder = SyncFolder(self.root)
+        self.app = TetherApp(self.folder, "token")
+
+    def test_first_sync_adopts_the_place_without_asking(self):
+        plan = self.app.reconcile(
+            [("a.server.lua", "one")], start=True, place=dict(self.OBBU)
+        )
+        self.assertNotIn("placeChanged", plan)
+        self.assertEqual(plan["place"], self.OBBU)
+        self.assertEqual(self.folder.read("a.server.lua"), "one")
+
+    def test_the_same_place_continues_silently(self):
+        self.app.reconcile([("a.server.lua", "one")], start=True, place=dict(self.OBBU))
+        plan = self.app.reconcile(
+            [("a.server.lua", "two")], start=True, place=dict(self.OBBU)
+        )
+        self.assertNotIn("placeChanged", plan)
+        self.assertEqual(self.folder.read("a.server.lua"), "two")
+
+    def test_a_different_place_changes_nothing(self):
+        self.app.reconcile([("a.server.lua", "one")], start=True, place=dict(self.OBBU))
+        # Make both sides move, so a mistaken sync would have plenty to do.
+        self.folder.write("a.server.lua", "disk edit")
+        plan = self.app.reconcile(
+            [("a.server.lua", "studio edit"), ("b.server.lua", "new")],
+            start=True,
+            place=dict(self.OTHER),
+        )
+        self.assertEqual(plan["placeChanged"]["stored"], self.OBBU)
+        self.assertEqual(plan["placeChanged"]["current"], self.OTHER)
+        self.assertEqual(plan["toStudio"], [])
+        self.assertEqual(plan["toDisk"], 0)
+        self.assertEqual(plan["deleteDisk"], 0)
+        self.assertEqual(plan["deleteStudio"], [])
+        self.assertEqual(self.app.place, self.OBBU)
+        self.assertEqual(self.folder.read("a.server.lua"), "disk edit")
+        self.assertFalse((self.root / "b.server.lua").exists())
+
+    def test_confirming_adopts_the_new_place_and_proceeds(self):
+        self.app.reconcile([("a.server.lua", "one")], start=True, place=dict(self.OBBU))
+        plan = self.app.reconcile(
+            [("a.server.lua", "two")],
+            start=True,
+            place=dict(self.OTHER),
+            confirm_place=True,
+        )
+        self.assertNotIn("placeChanged", plan)
+        self.assertEqual(self.app.place, self.OTHER)
+        self.assertEqual(self.folder.read("a.server.lua"), "two")
+
+    def test_ids_win_over_names(self):
+        self.app.reconcile([], start=True, place=dict(self.OBBU))
+        renamed = {"id": 111, "name": "Obby Renamed"}
+        plan = self.app.reconcile([], start=True, place=renamed)
+        self.assertNotIn("placeChanged", plan)
+        same_name = {"id": 222, "name": "Obby"}
+        plan = self.app.reconcile([], start=True, place=same_name)
+        self.assertIn("placeChanged", plan)
+
+    def test_unsaved_places_fall_back_to_names(self):
+        self.app.reconcile([], start=True, place={"id": 0, "name": "Obby"})
+        plan = self.app.reconcile([], start=True, place={"id": 0, "name": "Obby"})
+        self.assertNotIn("placeChanged", plan)
+        plan = self.app.reconcile([], start=True, place={"id": 0, "name": "Other"})
+        self.assertIn("placeChanged", plan)
+
+    def test_old_clients_that_omit_the_place_never_prompt(self):
+        self.app.reconcile([("a.server.lua", "one")], start=True, place=dict(self.OBBU))
+        plan = self.app.reconcile([("a.server.lua", "two")], start=True)
+        self.assertNotIn("placeChanged", plan)
+        self.assertEqual(self.folder.read("a.server.lua"), "two")
+        self.assertEqual(self.app.place, self.OBBU)
+
+    def test_the_place_round_trips_through_the_saved_state(self):
+        state = Path(self.tmp.name) / "state"
+        app = TetherApp(SyncFolder(self.root), "token", state_dir=state)
+        app.reconcile([], start=True, place=dict(self.OBBU))
+        app.save_base(force=True)
+
+        again = TetherApp(SyncFolder(self.root), "token", state_dir=state)
+        self.assertEqual(again.place, self.OBBU)
+
+
 if __name__ == "__main__":
     unittest.main()

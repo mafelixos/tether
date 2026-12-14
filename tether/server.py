@@ -569,20 +569,27 @@ def _place_name(place_name: object) -> str:
     return place_name.strip() if isinstance(place_name, str) else ""
 
 
-def place_key_of(place_id: object, place_name: object) -> str:
-    """A stable identity for a place: its id, or its name when unsaved."""
-    number = _place_number(place_id)
-    if number > 0:
-        return "id:%d" % number
-    name = _place_name(place_name)
-    return "name:" + name if name else ""
+def _normalise_place(place: object) -> Optional[Dict[str, object]]:
+    """A place as ``{"id": int, "name": str}``, or None when it names nothing."""
+    if not isinstance(place, dict):
+        return None
+    number = _place_number(place.get("id"))
+    name = _place_name(place.get("name"))
+    if number <= 0 and not name:
+        return None
+    return {"id": number if number > 0 else 0, "name": name}
 
 
-def _place_label(place_id: object, place_name: object) -> str:
-    number = _place_number(place_id)
-    if number > 0:
-        return str(number)
-    return _place_name(place_name)
+def _places_match(stored: Dict[str, object], current: Dict[str, object]) -> bool:
+    """Same place?  Ids when both sides have one, otherwise names."""
+    if int(stored.get("id") or 0) > 0 and int(current.get("id") or 0) > 0:
+        return int(stored["id"]) == int(current["id"])
+    stored_name = _place_name(stored.get("name"))
+    current_name = _place_name(current.get("name"))
+    if stored_name and current_name:
+        return stored_name == current_name
+    # One side cannot be compared with the other; do not prompt on a guess.
+    return True
 
 
 class TetherApp:
@@ -636,12 +643,10 @@ class TetherApp:
         # A new value on every start, so the plugin can tell a restarted server
         # from a slow one and compare the whole project again.
         self.epoch = secrets.token_hex(8)
-        # The one place this server run syncs.  The first reconcile that
-        # names a place binds it; a different place is refused until the
-        # server starts again, so the wrong place can never be written
-        # into this folder (or this folder into the wrong place).
-        self.place_key = ""
-        self.place_label = ""
+        # The place this folder was last synced with, saved beside ``base``
+        # so restarting the server does not forget it.  A different place
+        # is asked about, never silently synced into this folder.
+        self.place: Optional[Dict[str, object]] = None
         # Incremented on every Studio write, so the watcher can tell that a
         # file changed while it was being read.
         self.write_generation = 0
@@ -651,30 +656,6 @@ class TetherApp:
         self._last_save = 0.0
         self._load_base()
         self._prime_disk()
-
-    def check_place(self, place_id: object, place_name: object) -> Optional[str]:
-        """Bind this run to the first place it hears from.
-
-        Returns an error message when a later reconcile names a different
-        place, or None when the place matches (or none was named, as older
-        plugins do).
-        """
-        key = place_key_of(place_id, place_name)
-        if not key:
-            return None
-        label = _place_label(place_id, place_name)
-        with self.lock:
-            if not self.place_key:
-                self.place_key = key
-                self.place_label = label
-                return None
-            if self.place_key == key:
-                return None
-            return (
-                "This place (%s) doesn't match the place already syncing "
-                "(%s). Open the matching place, or restart Tether to "
-                "sync a different place." % (label, self.place_label)
-            )
 
     def backup_now(self) -> Dict[str, object]:
         """Zip the active project's scripts, the same as ``tether backup``."""
@@ -732,6 +713,7 @@ class TetherApp:
         excluded = raw.get("excluded")
         if isinstance(excluded, list):
             self.excluded = {str(key) for key in excluded if isinstance(key, str)}
+        self.place = _normalise_place(raw.get("place"))
 
     def save_base(self, force: bool = False) -> None:
         target = self._base_path()
@@ -747,6 +729,7 @@ class TetherApp:
                 "folder": str(self.folder.root.resolve()),
                 "base": dict(self.base),
                 "excluded": sorted(self.excluded),
+                "place": self.place,
             }
         temp_name: Optional[str] = None
         try:
@@ -772,7 +755,11 @@ class TetherApp:
         # change landed while it was being written.
         with self.lock:
             self._last_save = time.time()
-            if self.base == payload["base"] and self.excluded == set(payload["excluded"]):
+            if (
+                self.base == payload["base"]
+                and self.excluded == set(payload["excluded"])
+                and self.place == payload["place"]
+            ):
                 self._base_dirty = False
 
     def _set_base(self, key: Optional[str], content: Optional[str]) -> None:
@@ -1537,6 +1524,8 @@ class TetherApp:
         start: bool = False,
         skipped: int = 0,
         excluded: Optional[List[str]] = None,
+        place: Optional[Dict[str, object]] = None,
+        confirm_place: bool = False,
     ) -> Dict[str, object]:
         """Compare base, disk, and Studio, and decide what each side needs.
 
@@ -1558,6 +1547,45 @@ class TetherApp:
         remembered.  Disk is always read in full, so a page boundary cannot
         make a script look deleted.
         """
+        # ``place`` names the Studio place asking to sync.  A folder keeps
+        # the place it was last synced with: a different one (unconfirmed)
+        # gets an empty plan back and nothing is written, deleted, or
+        # renamed, so the plugin can ask the user first.  The very first
+        # sync of a folder simply adopts the place without asking.
+        current_place = _normalise_place(place)
+        if current_place is not None:
+            with self.lock:
+                stored_place = self.place
+                if (
+                    stored_place is not None
+                    and not confirm_place
+                    and not _places_match(stored_place, current_place)
+                ):
+                    return {
+                        "ok": True,
+                        "epoch": self.epoch,
+                        "revision": self.revision,
+                        "placeChanged": {
+                            "stored": dict(stored_place),
+                            "current": dict(current_place),
+                        },
+                        "place": dict(stored_place),
+                        "toStudio": [],
+                        "deleteStudio": [],
+                        "renames": [],
+                        "review": [],
+                        "paths": {},
+                        "routes": [],
+                        "errors": [],
+                        "toDisk": 0,
+                        "deleteDisk": 0,
+                        "renamed": 0,
+                        "bulkDelete": None,
+                    }
+                if stored_place != current_place:
+                    self.place = current_place
+                    self._base_dirty = True
+
         errors: List[Dict[str, str]] = []
         start_revision = self.revision
         skipped = max(0, int(skipped or 0))
@@ -2021,6 +2049,7 @@ class TetherApp:
             "paths": paths,
             "review": review,
             "bulkDelete": bulk_payload,
+            "place": self.place,
             "toDisk": written,
             "deleteDisk": removed,
             "renamed": renamed,
@@ -2252,7 +2281,10 @@ class TetherHandler(BaseHTTPRequestHandler):
                 if authorized:
                     payload["project"] = getattr(app, "project", "")
                     payload["folder"] = getattr(app, "folder_label", "")
-                    payload["place"] = getattr(app, "place_label", "")
+                    stored = getattr(app, "place", None)
+                    payload["place"] = (
+                        str(stored.get("name") or "") if isinstance(stored, dict) else ""
+                    )
                 self._json(200, payload)
             elif method == "GET" and path == "/files":
                 if "offset" in query or "limit" in query:
@@ -2352,9 +2384,9 @@ class TetherHandler(BaseHTTPRequestHandler):
                 epoch = body.get("epoch")
                 if isinstance(epoch, str) and epoch and epoch != app.epoch:
                     raise _HTTPError(409, "The server restarted; compare again.")
-                place_error = app.check_place(body.get("placeId"), body.get("placeName"))
-                if place_error:
-                    raise _HTTPError(409, place_error)
+                place = body.get("place")
+                if not isinstance(place, dict):
+                    place = None
                 plan = app.reconcile(
                     items,
                     complete,
@@ -2363,6 +2395,8 @@ class TetherHandler(BaseHTTPRequestHandler):
                     start=body.get("start", False) is True,
                     skipped=skipped,
                     excluded=excluded,
+                    place=place,
+                    confirm_place=body.get("confirmPlace", False) is True,
                 )
                 self._json(200, plan)
             elif method == "POST" and path == "/backup":

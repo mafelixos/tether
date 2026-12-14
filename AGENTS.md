@@ -75,10 +75,12 @@ Goals, in order: **no bugs**, **very easy to use**, **zero config**.
 - `/changes` carries an `epoch`; a new server with lower revision numbers is
   detected and the plugin compares everything again. A `/reconcile` page may
   carry the epoch it belongs to; a stale one is refused with HTTP 409.
-- One server run syncs one place: the first `/reconcile` that names a place
-  (`placeId`, or `placeName` while unsaved) binds it, and a different place
-  is refused with HTTP 409 until the server starts again. The plugin also
-  stops itself if the open place changes mid-session.
+- Each folder remembers the place it was last synced with (`place` in the
+  per-folder state file; ids compared when both sides have one, else names).
+  A different place gets an empty plan with `placeChanged` and nothing is
+  written, deleted, or renamed until the user confirms with `confirmPlace`.
+  A folder with no stored place adopts the first place silently, and clients
+  that omit `place` never prompt.
 - `.lua` and `.luau` are one script: the logical key ignores the extension, and
   the file already on disk wins so a project keeps its spelling.
 

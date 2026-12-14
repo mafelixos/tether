@@ -155,7 +155,15 @@ local reviewItems = {}
 -- comparison does not close them.
 local reviewPanels = {}
 -- What the Sync tab says under the status words.
-local syncStats = { total = 0, done = 0, scripts = 0, last = 0, place = "" }
+local syncStats = {
+	total = 0,
+	done = 0,
+	scripts = 0,
+	last = 0,
+	place = "",
+	confirmPlace = false,
+	placePrompt = nil,
+}
 -- Local edits the server has not confirmed yet, keyed by script (writes and
 -- renames) or path (deletes).  The queues above are emptied into a request;
 -- these keys survive a failed one until a full comparison agrees again.
@@ -1416,6 +1424,11 @@ local function buildUi()
 		projectFolder.TextTruncate = Enum.TextTruncate.AtEnd
 		projectFolder.LayoutOrder = 3
 
+		local placeLabel = makeLabel(card, "", 12, nil, "dim")
+		placeLabel.Size = UDim2.new(1, 0, 0, 16)
+		placeLabel.TextTruncate = Enum.TextTruncate.AtEnd
+		placeLabel.LayoutOrder = 4
+
 		local projectNote = makeLabel(projectBlock, "Change the project from the terminal.", 12, nil, "dim")
 		projectNote.Size = UDim2.new(1, 0, 0, 0)
 		projectNote.AutomaticSize = Enum.AutomaticSize.Y
@@ -1473,6 +1486,7 @@ local function buildUi()
 		ui.projectBlock = projectBlock
 		ui.projectName = projectName
 		ui.projectFolder = projectFolder
+		ui.placeLabel = placeLabel
 		ui.updateBlock = updateBlock
 		ui.updateLabel = updateLabel
 		ui.backupButton = backupButton
@@ -1916,7 +1930,9 @@ local function updateStats()
 	end
 	local text = ""
 	local waiting = unsentCount()
-	if syncing and serverDown and waiting > 0 then
+	if syncStats.placePrompt then
+		text = "Different place"
+	elseif syncing and serverDown and waiting > 0 then
 		text = waiting == 1 and "1 change waiting to send" or (waiting .. " changes waiting to send")
 	elseif syncing and not serverDown and not initialized and syncStats.total > 0 then
 		text = string.format("Comparing %d of %d scripts", syncStats.done, syncStats.total)
@@ -1938,7 +1954,7 @@ end
 -- Conflicts and large deletions wait here until the user picks a side.
 
 local function reviewCount()
-	return #reviewItems + (bulkDelete and 1 or 0)
+	return #reviewItems + (bulkDelete and 1 or 0) + (syncStats.placePrompt and 1 or 0)
 end
 
 function renderReview()
@@ -1956,6 +1972,78 @@ function renderReview()
 	ui.reviewEmpty.Text = "Nothing needs your attention."
 
 	local order = 1
+
+	if type(syncStats.placePrompt) == "table" then
+		-- This folder was last synced with a different place.  Nothing has
+		-- been written or deleted; the user chooses before anything moves.
+		local function placeText(place)
+			if type(place) == "table" then
+				if type(place.name) == "string" and place.name ~= "" then
+					return place.name
+				end
+				if place.id ~= nil then
+					return tostring(place.id)
+				end
+			end
+			return "another place"
+		end
+
+		local card = makeCard(scroll)
+		card.Size = UDim2.new(1, 0, 0, 0)
+		card.AutomaticSize = Enum.AutomaticSize.Y
+		card.LayoutOrder = order
+		order += 1
+		padding(card, 12, 12, 12, 12)
+		listLayout(card, Enum.FillDirection.Vertical, 6)
+
+		local title = makeLabel(card, "Different place open?", 14, Enum.Font.BuilderSansBold, "text")
+		title.Size = UDim2.new(1, 0, 0, 20)
+		title.LayoutOrder = 1
+
+		local body = makeLabel(
+			card,
+			"This folder was last synced with "
+				.. placeText(syncStats.placePrompt.stored)
+				.. ". "
+				.. placeText(syncStats.placePrompt.current)
+				.. " is open now. Nothing has been changed.",
+			12,
+			nil,
+			"sub"
+		)
+		body.Size = UDim2.new(1, 0, 0, 0)
+		body.AutomaticSize = Enum.AutomaticSize.Y
+		body.TextWrapped = true
+		body.TextYAlignment = Enum.TextYAlignment.Top
+		body.LayoutOrder = 2
+
+		local row = Instance.new("Frame")
+		row.BackgroundTransparency = 1
+		row.Size = UDim2.new(1, 0, 0, 32)
+		row.LayoutOrder = 3
+		row.Parent = card
+		listLayout(row, Enum.FillDirection.Horizontal, 8)
+
+		local use = makeButton(row, "Use this place", "primary", 13)
+		use.Size = UDim2.new(0.5, -4, 1, 0)
+		use.LayoutOrder = 1
+		use.MouseButton1Click:Connect(function()
+			syncStats.placePrompt = nil
+			syncStats.confirmPlace = true
+			plugin:SetSetting("TetherSyncing", true)
+			startSync()
+		end)
+
+		local cancel = makeButton(row, "Cancel", "secondary", 13)
+		cancel.Size = UDim2.new(0.5, -4, 1, 0)
+		cancel.LayoutOrder = 2
+		cancel.MouseButton1Click:Connect(function()
+			syncStats.placePrompt = nil
+			plugin:SetSetting("TetherSyncing", false)
+			renderReview()
+			updateGui()
+		end)
+	end
 
 	if bulkDelete then
 		local card = makeCard(scroll)
@@ -2234,6 +2322,9 @@ local function updateGui()
 	ui.projectBlock.Visible = hasProject
 	ui.projectName.Text = serverInfo.project
 	ui.projectFolder.Text = serverInfo.folder
+	ui.placeLabel.Text = serverInfo.place ~= ""
+		and ("Last synced with: " .. serverInfo.place)
+		or "Not synced yet"
 
 	local latest = serverInfo.latest
 	local updateVisible = latest ~= "" and latest ~= TETHER_VERSION
@@ -3497,15 +3588,24 @@ local function reconcileOnce()
 	syncStats.total = total
 	syncStats.done = 0
 	syncStats.scripts = total
-	-- Name the place once for the whole pass, so every page carries the
-	-- same identity and the server can refuse a different place.
-	local placeId, placeName = 0, ""
-	local identity = placeIdentity()
-	if string.sub(identity, 1, 3) == "id:" then
-		placeId = tonumber(string.sub(identity, 4)) or 0
-	elseif string.sub(identity, 1, 5) == "name:" then
-		placeName = string.sub(identity, 6)
+	-- Name this place on the first page only: the server remembers the
+	-- place the folder was last synced with and asks before a different
+	-- one takes over.  Confirming that ask is a one-shot flag.
+	local placeInfo = { id = "0", name = "" }
+	local okPlaceId, placeIdNow = pcall(function()
+		return game.PlaceId
+	end)
+	if okPlaceId and placeIdNow ~= nil then
+		placeInfo.id = tostring(placeIdNow)
 	end
+	local okPlaceName, placeNameNow = pcall(function()
+		return game.Name
+	end)
+	if okPlaceName and type(placeNameNow) == "string" then
+		placeInfo.name = placeNameNow
+	end
+	local confirmPlace = syncStats.confirmPlace == true
+	syncStats.confirmPlace = false
 	local passEpoch = nil
 	updateGui()
 	local index = 1
@@ -3544,18 +3644,16 @@ local function reconcileOnce()
 			excluded = excluded,
 			start = first,
 			epoch = serverEpoch,
-			placeId = placeId,
-			placeName = placeName,
+			place = first and placeInfo or nil,
+			confirmPlace = first and confirmPlace or nil,
 		})
 		if not plan then
 			if status == 409
-				and string.find(string.lower(tostring(err or "")), "place", 1, true)
+				and string.find(string.lower(tostring(err or "")), "restarted", 1, true)
 			then
-				-- Another place already owns this server run.  Retrying
-				-- would only be refused again, so stop and say why.
-				addLog("error", "Place doesn't match", tostring(err))
-				stopSync()
-				return false
+				-- Our epoch is stale; forget it so the next pass learns
+				-- the new run's instead of being refused forever.
+				serverEpoch = nil
 			end
 			handleRequestError(err, status)
 			return false
@@ -3567,6 +3665,14 @@ local function reconcileOnce()
 		end
 		first = false
 		markOnline()
+		if type(plan.placeChanged) == "table" then
+			-- A different place is open.  The server changed nothing;
+			-- stop and let the user choose in the Review tab.
+			syncStats.placePrompt = plan.placeChanged
+			stopSync()
+			addLog("error", "Different place open")
+			return false
+		end
 		if type(plan.error) == "string" and plan.error ~= "" then
 			-- The server could not compare the folder at all (for example,
 			-- two files differ only in case).  Do not pretend it worked.
@@ -3921,6 +4027,7 @@ function startSync()
 	syncStats.done = 0
 	syncStats.scripts = 0
 	syncStats.place = placeIdentity()
+	syncStats.placePrompt = nil
 	unsent = {}
 	bulkDelete = nil
 	reviewNoticeShown = false
@@ -4070,9 +4177,7 @@ local function diagnosticsText()
 	add("Project: " .. (serverInfo.project ~= "" and serverInfo.project or "(none)"))
 	add("Folder: " .. (serverInfo.folder ~= "" and serverInfo.folder or "(unknown)"))
 	add("Place: " .. placeName .. " (" .. placeId .. ")")
-	if serverInfo.place ~= "" then
-		add("Server is syncing place: " .. serverInfo.place)
-	end
+	add("Last synced with: " .. (serverInfo.place ~= "" and serverInfo.place or "(not synced yet)"))
 	add("Waiting to send: " .. unsentCount())
 	add("Needs review: " .. reviewCount())
 	add("")

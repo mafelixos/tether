@@ -209,13 +209,11 @@ tether project add obby
 tether project use obby
 ```
 
-Switching projects restarts the server if it is running. Open the matching
-place in Studio before you switch; otherwise the plugin sends the scripts of
-the place that is open into the new project's folder. Tether also guards
-against this: a server run syncs one place only, so a different place is
-refused until the server starts again, and the plugin stops itself if the
-open place changes while it is syncing. Restarting the server (for example
-with `tether stop` and `tether start`) is how a different place takes over.
+Switching projects restarts the server if it is running. The folder also
+remembers the place it was last synced with. If a different place is open,
+Tether changes nothing and asks in the Review tab: **Use this place** makes
+the open place the folder's place from now on, and **Cancel** disconnects.
+A brand-new project never asks — its first sync simply adopts the place.
 
 Backups are written to Tether's data folder as `<project>-<date>-<time>.zip`,
 and the newest ten are kept for each project.
@@ -260,7 +258,9 @@ and follows the Studio theme.
   compares the two copies in place (`-` for the file on disk, `+` for the
   script in Studio), capped for long scripts, and **Open in Studio** goes to the
   script. Right-click a path to copy it. On a large-deletion question,
-  **Back up first** zips the project's files before you choose.
+  **Back up first** zips the project's files before you choose. A different
+  place landing here stops the sync until you choose **Use this place** or
+  **Cancel**.
 - **Activity** lists scripts sent and received, newest first. Click an entry to
   open that script in Studio, or right-click it to copy the path. Sync all
   sends every script in Studio again, and Clear empties the list.
@@ -269,7 +269,8 @@ and follows the Studio theme.
   launch switches, and the active project. **Copy diagnostics** puts the plugin
   and server versions, address, state, project, place, queue and the last few
   activity lines on the clipboard for a bug report. The access key is never
-  included. **Back up now** makes the same zip backup as `tether backup`.
+  included. **Back up now** makes the same zip backup as `tether backup`, and
+  the project card shows the place the folder was last synced with.
 
 When the plugin finds a running server and is not connected, it offers to
 connect with a card in the corner of the window. Studio does not allow plugins
@@ -358,6 +359,13 @@ would delete a large number of scripts. Tether never guesses: choose **Keep
 Studio** or **Keep disk** for a conflict, and confirm or cancel the deletion
 for a large clean-up. **Show changes** shows what differs before you decide.
 The sync carries on by itself afterwards.
+
+### It asks about a different place
+
+The folder was last synced with a different Studio place (the Review card
+names both). Nothing was written or deleted. Open the place the folder
+belongs to and connect again, or choose **Use this place** if the open place
+is the right one now — that is remembered for next time.
 
 ### A script has a strange name on disk
 
