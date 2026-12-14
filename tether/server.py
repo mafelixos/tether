@@ -552,6 +552,39 @@ class SyncFolder:
 # -- Shared state ------------------------------------------------------------
 
 
+def _place_number(place_id: object) -> int:
+    if isinstance(place_id, bool):
+        return 0
+    if isinstance(place_id, int):
+        return place_id
+    if isinstance(place_id, str):
+        try:
+            return int(place_id.strip())
+        except ValueError:
+            return 0
+    return 0
+
+
+def _place_name(place_name: object) -> str:
+    return place_name.strip() if isinstance(place_name, str) else ""
+
+
+def place_key_of(place_id: object, place_name: object) -> str:
+    """A stable identity for a place: its id, or its name when unsaved."""
+    number = _place_number(place_id)
+    if number > 0:
+        return "id:%d" % number
+    name = _place_name(place_name)
+    return "name:" + name if name else ""
+
+
+def _place_label(place_id: object, place_name: object) -> str:
+    number = _place_number(place_id)
+    if number > 0:
+        return str(number)
+    return _place_name(place_name)
+
+
 class TetherApp:
     """Shared state for the HTTP handlers and the disk watcher."""
 
@@ -603,6 +636,12 @@ class TetherApp:
         # A new value on every start, so the plugin can tell a restarted server
         # from a slow one and compare the whole project again.
         self.epoch = secrets.token_hex(8)
+        # The one place this server run syncs.  The first reconcile that
+        # names a place binds it; a different place is refused until the
+        # server starts again, so the wrong place can never be written
+        # into this folder (or this folder into the wrong place).
+        self.place_key = ""
+        self.place_label = ""
         # Incremented on every Studio write, so the watcher can tell that a
         # file changed while it was being read.
         self.write_generation = 0
@@ -612,6 +651,30 @@ class TetherApp:
         self._last_save = 0.0
         self._load_base()
         self._prime_disk()
+
+    def check_place(self, place_id: object, place_name: object) -> Optional[str]:
+        """Bind this run to the first place it hears from.
+
+        Returns an error message when a later reconcile names a different
+        place, or None when the place matches (or none was named, as older
+        plugins do).
+        """
+        key = place_key_of(place_id, place_name)
+        if not key:
+            return None
+        label = _place_label(place_id, place_name)
+        with self.lock:
+            if not self.place_key:
+                self.place_key = key
+                self.place_label = label
+                return None
+            if self.place_key == key:
+                return None
+            return (
+                "This place (%s) doesn't match the place already syncing "
+                "(%s). Open the matching place, or restart Tether to "
+                "sync a different place." % (label, self.place_label)
+            )
 
     def backup_now(self) -> Dict[str, object]:
         """Zip the active project's scripts, the same as ``tether backup``."""
@@ -2189,6 +2252,7 @@ class TetherHandler(BaseHTTPRequestHandler):
                 if authorized:
                     payload["project"] = getattr(app, "project", "")
                     payload["folder"] = getattr(app, "folder_label", "")
+                    payload["place"] = getattr(app, "place_label", "")
                 self._json(200, payload)
             elif method == "GET" and path == "/files":
                 if "offset" in query or "limit" in query:
@@ -2282,6 +2346,15 @@ class TetherHandler(BaseHTTPRequestHandler):
                     isinstance(item, str) for item in excluded
                 ):
                     excluded = None
+                # A page from before a restart must not be mixed into this
+                # run's comparison.  Plugins that send no epoch (older
+                # ones) are simply not checked.
+                epoch = body.get("epoch")
+                if isinstance(epoch, str) and epoch and epoch != app.epoch:
+                    raise _HTTPError(409, "The server restarted; compare again.")
+                place_error = app.check_place(body.get("placeId"), body.get("placeName"))
+                if place_error:
+                    raise _HTTPError(409, place_error)
                 plan = app.reconcile(
                     items,
                     complete,

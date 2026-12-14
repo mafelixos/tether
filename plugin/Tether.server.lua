@@ -136,7 +136,7 @@ local requestTimes = {}
 local throttleLogged = false
 local batchSupported = true
 local activeTab = "sync"
-local serverInfo = { project = "", folder = "", latest = "", version = "" }
+local serverInfo = { project = "", folder = "", latest = "", version = "", place = "" }
 
 local connections = {}
 local guiConnections = {}
@@ -155,7 +155,7 @@ local reviewItems = {}
 -- comparison does not close them.
 local reviewPanels = {}
 -- What the Sync tab says under the status words.
-local syncStats = { total = 0, done = 0, scripts = 0, last = 0 }
+local syncStats = { total = 0, done = 0, scripts = 0, last = 0, place = "" }
 -- Local edits the server has not confirmed yet, keyed by script (writes and
 -- renames) or path (deletes).  The queues above are emptied into a request;
 -- these keys survive a failed one until a full comparison agrees again.
@@ -1811,6 +1811,48 @@ local function formatClock(stamp)
 	return os.date("%H:%M", stamp)
 end
 
+-- Which place is open: its id, or its name while it has never been saved.
+-- Empty when Studio will not say, which must never stop a sync by itself.
+local function placeIdentity()
+	local okId, id = pcall(function()
+		return game.PlaceId
+	end)
+	if okId and type(id) == "number" and id > 0 then
+		return "id:" .. tostring(math.floor(id))
+	end
+	local okName, name = pcall(function()
+		return game.Name
+	end)
+	if okName and type(name) == "string" and trim(name) ~= "" then
+		return "name:" .. trim(name)
+	end
+	return ""
+end
+
+-- True (and syncing stopped) when the open place is no longer the one this
+-- session started in.  Opening a different place must not write its scripts
+-- into this session's folder, or this folder's scripts into it.
+local function placeChanged()
+	if not syncing then
+		return false
+	end
+	local current = placeIdentity()
+	if syncStats.place == "" then
+		-- The place could not be named when syncing started; name it now
+		-- rather than stopping a sync that may be perfectly fine.
+		syncStats.place = current
+		return false
+	end
+	if current == "" or current == syncStats.place then
+		return false
+	end
+	stopSync()
+	plugin:SetSetting("TetherSyncing", false)
+	addLog("error", "Place changed", "Syncing stopped; reconnect in the right place")
+	showToast("Place changed. Tether stopped syncing.")
+	return true
+end
+
 -- How many Studio changes the server has not confirmed yet.
 local function unsentCount()
 	local total = 0
@@ -2333,6 +2375,14 @@ local function rawRequest(method, path, body)
 			tostring(response.StatusCode),
 			tostring(response.StatusMessage or "")
 		)
+		-- The server's own explanation (when it sent one) is worth more
+		-- than the bare status line, for logs and for the user.
+		local bodyOk, decoded = pcall(function()
+			return HttpService:JSONDecode(response.Body)
+		end)
+		if bodyOk and type(decoded) == "table" and type(decoded.error) == "string" then
+			message = string.format("HTTP %s: %s", tostring(response.StatusCode), decoded.error)
+		end
 		return nil, message, status
 	end
 
@@ -2413,7 +2463,7 @@ end
 
 -- Remembers the project name and folder the server reports (if it does).
 local function storeInfo(health)
-	local project, folder, latest, version = "", "", "", ""
+	local project, folder, latest, version, place = "", "", "", "", ""
 	if type(health) == "table" then
 		if type(health.project) == "string" then
 			project = health.project
@@ -2427,11 +2477,15 @@ local function storeInfo(health)
 		if type(health.version) == "string" then
 			version = health.version
 		end
+		if type(health.place) == "string" then
+			place = health.place
+		end
 	end
 	serverInfo.project = project
 	serverInfo.folder = folder
 	serverInfo.latest = latest
 	serverInfo.version = version
+	serverInfo.place = place
 end
 
 local function refreshInfo()
@@ -3088,6 +3142,9 @@ local function flushChanges()
 	if not stillCurrent(token, serverAddress) then
 		return
 	end
+	if placeChanged() then
+		return
+	end
 	-- Every local edit this flush takes should come off the "waiting" list
 	-- when it finishes; edits made while it runs stay listed.
 	local settled = true
@@ -3440,6 +3497,16 @@ local function reconcileOnce()
 	syncStats.total = total
 	syncStats.done = 0
 	syncStats.scripts = total
+	-- Name the place once for the whole pass, so every page carries the
+	-- same identity and the server can refuse a different place.
+	local placeId, placeName = 0, ""
+	local identity = placeIdentity()
+	if string.sub(identity, 1, 3) == "id:" then
+		placeId = tonumber(string.sub(identity, 4)) or 0
+	elseif string.sub(identity, 1, 5) == "name:" then
+		placeName = string.sub(identity, 6)
+	end
+	local passEpoch = nil
 	updateGui()
 	local index = 1
 	local first = true
@@ -3476,8 +3543,20 @@ local function reconcileOnce()
 			skipped = skippedScripts,
 			excluded = excluded,
 			start = first,
+			epoch = serverEpoch,
+			placeId = placeId,
+			placeName = placeName,
 		})
 		if not plan then
+			if status == 409
+				and string.find(string.lower(tostring(err or "")), "place", 1, true)
+			then
+				-- Another place already owns this server run.  Retrying
+				-- would only be refused again, so stop and say why.
+				addLog("error", "Place doesn't match", tostring(err))
+				stopSync()
+				return false
+			end
 			handleRequestError(err, status)
 			return false
 		end
@@ -3496,6 +3575,14 @@ local function reconcileOnce()
 			return false
 		end
 		if type(plan.epoch) == "string" then
+			if passEpoch ~= nil and plan.epoch ~= passEpoch then
+				-- The server restarted mid-pass; these pages do not belong
+				-- to one comparison.  Start again against the new run.
+				serverEpoch = plan.epoch
+				initialized = false
+				return false
+			end
+			passEpoch = plan.epoch
 			serverEpoch = plan.epoch
 		end
 		applyPlan(plan)
@@ -3769,6 +3856,9 @@ end
 local function syncLoop(token)
 	local failures = 0
 	while syncing and token == syncToken do
+		if placeChanged() then
+			return
+		end
 		local now = os.time()
 		if serverDown and now - lastRetry < 5 then
 			task.wait(1)
@@ -3830,6 +3920,7 @@ function startSync()
 	syncStats.total = 0
 	syncStats.done = 0
 	syncStats.scripts = 0
+	syncStats.place = placeIdentity()
 	unsent = {}
 	bulkDelete = nil
 	reviewNoticeShown = false
@@ -3886,6 +3977,7 @@ function stopSync()
 	ignoreSource = {}
 	initialized = false
 	unsent = {}
+	syncStats.place = ""
 	linkState = nil
 	problem = nil
 	lastRevision = 0
@@ -3978,6 +4070,9 @@ local function diagnosticsText()
 	add("Project: " .. (serverInfo.project ~= "" and serverInfo.project or "(none)"))
 	add("Folder: " .. (serverInfo.folder ~= "" and serverInfo.folder or "(unknown)"))
 	add("Place: " .. placeName .. " (" .. placeId .. ")")
+	if serverInfo.place ~= "" then
+		add("Server is syncing place: " .. serverInfo.place)
+	end
 	add("Waiting to send: " .. unsentCount())
 	add("Needs review: " .. reviewCount())
 	add("")

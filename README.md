@@ -211,7 +211,11 @@ tether project use obby
 
 Switching projects restarts the server if it is running. Open the matching
 place in Studio before you switch; otherwise the plugin sends the scripts of
-the place that is open into the new project's folder.
+the place that is open into the new project's folder. Tether also guards
+against this: a server run syncs one place only, so a different place is
+refused until the server starts again, and the plugin stops itself if the
+open place changes while it is syncing. Restarting the server (for example
+with `tether stop` and `tether start`) is how a different place takes over.
 
 Backups are written to Tether's data folder as `<project>-<date>-<time>.zip`,
 and the newest ten are kept for each project.

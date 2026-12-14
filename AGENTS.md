@@ -73,7 +73,12 @@ Goals, in order: **no bugs**, **very easy to use**, **zero config**.
   lists scripts moved outside the synced services; their disk files are kept
   and ignored until the script returns.
 - `/changes` carries an `epoch`; a new server with lower revision numbers is
-  detected and the plugin compares everything again.
+  detected and the plugin compares everything again. A `/reconcile` page may
+  carry the epoch it belongs to; a stale one is refused with HTTP 409.
+- One server run syncs one place: the first `/reconcile` that names a place
+  (`placeId`, or `placeName` while unsaved) binds it, and a different place
+  is refused with HTTP 409 until the server starts again. The plugin also
+  stops itself if the open place changes mid-session.
 - `.lua` and `.luau` are one script: the logical key ignores the extension, and
   the file already on disk wins so a project keeps its spelling.
 
