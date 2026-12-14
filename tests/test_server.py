@@ -150,7 +150,11 @@ class SyncFolderTests(unittest.TestCase):
         (self.root / "main.lua").write_text("one\n", encoding="utf-8")
         self.folder.list_files()  # remember the folder as it is now
         (self.root / "Main.lua").write_text("two\n", encoding="utf-8")
-        if not (self.root / "main.lua").exists():
+        # On a case-insensitive file system the second write replaced the
+        # first, so there is no clash to see.  Ask the directory itself:
+        # exists() would still find "main.lua" there.
+        names = {entry.name for entry in self.root.iterdir()}
+        if names != {"main.lua", "Main.lua"}:
             self.skipTest("This file system ignores case.")
         with self.assertRaises(NameClash):
             self.folder.list_files()
