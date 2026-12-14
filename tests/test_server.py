@@ -353,6 +353,51 @@ class ApiTests(unittest.TestCase):
         status, _ = self.reconcile(epoch=payload["epoch"])
         self.assertEqual(status, 200)
 
+    def session_call(self, session, path="/files", extra=None):
+        headers = {"X-Tether-Session": session}
+        headers.update(extra or {})
+        return self.call("GET", path, headers=headers)
+
+    def test_the_first_session_wins_and_the_second_is_busy(self):
+        status, _ = self.session_call("window-a")
+        self.assertEqual(status, 200)
+        status, payload = self.session_call("window-b")
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["code"], "busy")
+        status, _ = self.session_call("window-a")
+        self.assertEqual(status, 200)
+
+    def test_requests_without_a_session_still_work(self):
+        status, _ = self.session_call("window-a")
+        self.assertEqual(status, 200)
+        status, _ = self.call("GET", "/files")
+        self.assertEqual(status, 200)
+        status, _ = self.session_call("window-a")
+        self.assertEqual(status, 200)
+
+    def test_a_quiet_session_is_replaced(self):
+        self.session_call("window-a")
+        self.app.client_seen -= 1000
+        status, _ = self.session_call("window-b")
+        self.assertEqual(status, 200)
+        status, payload = self.session_call("window-a")
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["code"], "busy")
+
+    def test_takeover_replaces_the_active_session(self):
+        self.session_call("window-a")
+        status, _ = self.session_call(
+            "window-b", extra={"X-Tether-Takeover": "1"}
+        )
+        self.assertEqual(status, 200)
+        status, _ = self.session_call("window-a")
+        self.assertEqual(status, 409)
+
+    def test_health_stays_open_to_both_windows(self):
+        self.session_call("window-a")
+        status, _ = self.session_call("window-b", path="/health")
+        self.assertEqual(status, 200)
+
     def test_backup_of_an_empty_project_says_so(self):
         data = self.root / "data"
         with mock.patch.dict(os.environ, {"TETHER_DATA_DIR": str(data)}):

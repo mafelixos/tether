@@ -253,7 +253,10 @@ and follows the Studio theme.
   single button to connect or disconnect. A line under the state shows what is
   happening: progress while a large project is compared ("Comparing 1,240 of
   4,000 scripts"), how many edits are waiting to be sent while the server is
-  off, or the script count and the time of the last sync.
+  off, or the script count and the time of the last sync. Only one Studio
+  window syncs a folder at a time: a second window shows **Another window**
+  and waits (its queued edits stay put), with a **Take over** button to hand
+  syncing to it instead.
 - **Review** holds the changes Tether will not make on its own. **Show changes**
   compares the two copies in place (`-` for the file on disk, `+` for the
   script in Studio), capped for long scripts, and **Open in Studio** goes to the

@@ -38,6 +38,12 @@ Goals, in order: **no bugs**, **very easy to use**, **zero config**.
   | `POST` | `/backup` | Zips the active project's scripts; manual only, never automatic |
   | `POST` | `/shutdown` | Stop gracefully, saving state first |
 
+- One Studio window at a time: every request except `/health` may carry
+  `X-Tether-Session`; a second session is refused with HTTP 409 and
+  `code: "busy"` until it takes over (`X-Tether-Takeover: 1`) or the active
+  session has been quiet for 45 seconds. No session header (older plugin, the
+  command line) is always allowed.
+
 - Detect disk changes with a background thread that checks modified times
   every **1 second**.
 - Read and write **UTF-8 only**. Accept `.lua` and `.luau` files.

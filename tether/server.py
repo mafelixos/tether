@@ -71,6 +71,9 @@ MAX_CONNECTIONS = 32
 # A rename or delete that touches more than this many files is shown to the
 # user before it happens, so a mistake cannot wipe a whole project.
 BULK_DELETE_FILES = 20
+# One Studio window syncs a folder at a time.  A session that has not been
+# heard from for this long is treated as closed, so its replacement can sync.
+SESSION_TIMEOUT = 45.0
 BAD_NAME_CHARS = set('\\:*?"<>|')
 
 LOGGER = logging.getLogger("tether")
@@ -647,6 +650,9 @@ class TetherApp:
         # so restarting the server does not forget it.  A different place
         # is asked about, never silently synced into this folder.
         self.place: Optional[Dict[str, object]] = None
+        # The Studio window currently syncing (see claim_session).
+        self.client_session = ""
+        self.client_seen = 0.0
         # Incremented on every Studio write, so the watcher can tell that a
         # file changed while it was being read.
         self.write_generation = 0
@@ -656,6 +662,29 @@ class TetherApp:
         self._last_save = 0.0
         self._load_base()
         self._prime_disk()
+
+    def claim_session(self, session_id: object, takeover: bool = False) -> bool:
+        """One Studio window at a time; True when this request may proceed.
+
+        A request with no session id (an older plugin, or the command line)
+        is always allowed and does not disturb the active session.  The
+        active session stops being active after SESSION_TIMEOUT of silence,
+        or at once when another window explicitly takes over.
+        """
+        if not isinstance(session_id, str) or not session_id:
+            return True
+        now = time.monotonic()
+        with self.lock:
+            if not self.client_session or self.client_session == session_id:
+                self.client_session = session_id
+                self.client_seen = now
+                return True
+            if takeover or now - self.client_seen > SESSION_TIMEOUT:
+                self.client_session = session_id
+                self.client_seen = now
+                LOGGER.info("Another Studio window took over syncing")
+                return True
+            return False
 
     def backup_now(self) -> Dict[str, object]:
         """Zip the active project's scripts, the same as ``tether backup``."""
@@ -2236,10 +2265,11 @@ class TetherApp:
 
 
 class _HTTPError(Exception):
-    def __init__(self, code: int, message: str):
+    def __init__(self, code: int, message: str, error_code: Optional[str] = None):
         super().__init__(message)
         self.code = code
         self.message = message
+        self.error_code = error_code
 
 
 class TetherHandler(BaseHTTPRequestHandler):
@@ -2269,6 +2299,18 @@ class TetherHandler(BaseHTTPRequestHandler):
             if path != "/health" and not authorized:
                 LOGGER.debug("A request without the right key was refused")
                 raise _HTTPError(401, "Unauthorized.")
+
+            # One Studio window at a time.  /health stays open to every
+            # window, so a waiting one can still show the project.
+            if path != "/health" and not app.claim_session(
+                self.headers.get("X-Tether-Session") or "",
+                takeover=self.headers.get("X-Tether-Takeover") == "1",
+            ):
+                raise _HTTPError(
+                    409,
+                    "Another Studio window is syncing this folder.",
+                    "busy",
+                )
 
             if method == "GET" and path == "/health":
                 payload = {
@@ -2430,7 +2472,10 @@ class TetherHandler(BaseHTTPRequestHandler):
             else:
                 raise _HTTPError(404, "Not found.")
         except _HTTPError as exc:
-            self._json(exc.code, {"error": exc.message})
+            payload: Dict[str, object] = {"error": exc.message}
+            if exc.error_code:
+                payload["code"] = exc.error_code
+            self._json(exc.code, payload)
         except InvalidPath:
             self._json(400, {"error": "That path isn't allowed."})
         except NameClash as exc:

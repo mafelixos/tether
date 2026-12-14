@@ -137,6 +137,20 @@ local throttleLogged = false
 local batchSupported = true
 local activeTab = "sync"
 local serverInfo = { project = "", folder = "", latest = "", version = "", place = "" }
+-- One sync session per plugin instance (one Studio window).  Deliberately
+-- not saved in plugin settings: two windows share those settings and would
+-- collide.  The server lets only one session sync a folder at a time.
+local sessionId = ""
+do
+	local okGuid, guid = pcall(function()
+		return HttpService:GenerateGUID(false)
+	end)
+	if okGuid and type(guid) == "string" and guid ~= "" then
+		sessionId = guid
+	else
+		sessionId = "session-" .. tostring(os.time())
+	end
+end
 
 local connections = {}
 local guiConnections = {}
@@ -163,6 +177,8 @@ local syncStats = {
 	place = "",
 	confirmPlace = false,
 	placePrompt = nil,
+	busy = false,
+	takeover = false,
 }
 -- Local edits the server has not confirmed yet, keyed by script (writes and
 -- renames) or path (deletes).  The queues above are emptied into a request;
@@ -1180,6 +1196,11 @@ local function buildUi()
 		connectButton.Position = UDim2.fromOffset(0, 24)
 		connectButton.Size = UDim2.new(1, 0, 0, 44)
 
+		local takeoverButton = makeButton(column, "Take over", "secondary", 13)
+		takeoverButton.Size = UDim2.new(1, 0, 0, 36)
+		takeoverButton.LayoutOrder = 6
+		takeoverButton.Visible = false
+
 		ui.ringHolder = ringHolder
 		ui.ring = ring
 		ui.ringStroke = ringStroke
@@ -1192,6 +1213,7 @@ local function buildUi()
 		ui.statsLabel = statsLabel
 		ui.connectButton = connectButton
 		ui.connectState = connectState
+		ui.takeoverButton = takeoverButton
 	end
 
 	-- Activity page: the live feed
@@ -2290,6 +2312,9 @@ local function updateGui()
 	elseif problem == "blocked" then
 		label, color, glyph = "Can't connect", palette.red, "bang"
 		hint = "Studio blocked the request. Allow it when asked."
+	elseif syncStats.busy then
+		label, color, glyph = "Another window", palette.amber, "dots"
+		hint = "Only one Studio can sync this folder."
 	elseif syncing and serverDown then
 		label, color, glyph = "Connecting", palette.amber, "dots"
 		hint = "Waiting for Tether to start."
@@ -2314,6 +2339,7 @@ local function updateGui()
 
 	ui.connectButton.Text = syncing and "Disconnect" or "Connect"
 	setButtonState(ui.connectState, syncing and "secondary" or "primary", false)
+	ui.takeoverButton.Visible = syncStats.busy == true
 	setButtonState(ui.syncAllState, "ghost", not (syncing and initialized and not serverDown))
 
 	local hasProject = serverInfo.project ~= ""
@@ -2442,7 +2468,15 @@ end
 
 local function rawRequest(method, path, body)
 	local ok, response = pcall(function()
-		local headers = { ["X-Tether-Token"] = currentToken() }
+		local headers = {
+			["X-Tether-Token"] = currentToken(),
+			["X-Tether-Session"] = sessionId,
+		}
+		if syncStats.takeover then
+			-- One-shot: asking to take over from the other window.
+			headers["X-Tether-Takeover"] = "1"
+			syncStats.takeover = false
+		end
 		local options = {
 			Url = baseUrl .. path,
 			Method = method,
@@ -2471,10 +2505,16 @@ local function rawRequest(method, path, body)
 		local bodyOk, decoded = pcall(function()
 			return HttpService:JSONDecode(response.Body)
 		end)
-		if bodyOk and type(decoded) == "table" and type(decoded.error) == "string" then
-			message = string.format("HTTP %s: %s", tostring(response.StatusCode), decoded.error)
+		local errorCode = nil
+		if bodyOk and type(decoded) == "table" then
+			if type(decoded.error) == "string" then
+				message = string.format("HTTP %s: %s", tostring(response.StatusCode), decoded.error)
+			end
+			if type(decoded.code) == "string" then
+				errorCode = decoded.code
+			end
 		end
-		return nil, message, status
+		return nil, message, status, errorCode
 	end
 
 	local decodedOk, decoded = pcall(function()
@@ -2508,12 +2548,12 @@ local function waitForBudget()
 end
 
 local function request(method, path, body)
-	local result, err, status
+	local result, err, status, code
 	for _ = 1, 4 do
 		waitForBudget()
-		result, err, status = rawRequest(method, path, body)
+		result, err, status, code = rawRequest(method, path, body)
 		if result ~= nil or not isThrottled(err, status) then
-			return result, err, status
+			return result, err, status, code
 		end
 		-- Studio said slow down anyway: pause, then try again.
 		if not throttleLogged then
@@ -2522,7 +2562,7 @@ local function request(method, path, body)
 		end
 		task.wait(15)
 	end
-	return result, err, status
+	return result, err, status, code
 end
 
 -- True when a request still belongs to the sync session that started it.
@@ -2630,11 +2670,26 @@ end
 
 local function markOnline()
 	lastHttpError = nil
+	if syncStats.busy then
+		-- This window owns the folder again; compare everything afresh.
+		syncStats.busy = false
+		initialized = false
+	end
 	setLink("online")
 end
 
-local function handleRequestError(err, status)
+local function handleRequestError(err, status, code)
 	debugLog(err)
+	if code == "busy" then
+		-- Another Studio window is syncing this folder.  Quietly retry;
+		-- queued edits stay queued in Studio until our turn comes.
+		if not syncStats.busy then
+			syncStats.busy = true
+			addLog("error", "Another window", "Only one Studio can sync this folder.")
+		end
+		updateGui()
+		return
+	end
 	local kind = classify(err, status)
 	if kind == "throttled" then
 		return -- Studio's request limit, not a lost connection
@@ -2654,9 +2709,9 @@ end
 -- own, and a backup never deletes anything.  ``done`` gets the server's
 -- answer, or nil when the backup could not be made.
 function backupNow(done)
-	local result, err, status = request("POST", "/backup", {})
+	local result, err, status, code = request("POST", "/backup", {})
 	if not result then
-		handleRequestError(err, status)
+		handleRequestError(err, status, code)
 		addLog("error", "Couldn't back up")
 		if done then
 			done(nil)
@@ -3140,20 +3195,20 @@ end
 -- Sends scripts in a few large requests instead of one request each.
 local function sendItems(items)
 	if batchSupported then
-		local result, err, status = request("POST", "/studio-changes", { files = items })
+		local result, err, status, code = request("POST", "/studio-changes", { files = items })
 		if result then
 			return true, result
 		end
 		if status ~= 404 then
-			handleRequestError(err, status)
+			handleRequestError(err, status, code)
 			return false
 		end
 		batchSupported = false -- an older server: fall back to one at a time
 	end
 	for _, item in ipairs(items) do
-		local result, err, status = request("POST", "/studio-change", item)
+		local result, err, status, code = request("POST", "/studio-change", item)
 		if not result then
-			handleRequestError(err, status)
+			handleRequestError(err, status, code)
 			return false
 		end
 	end
@@ -3269,7 +3324,7 @@ local function flushChanges()
 		settled = false
 		initialized = false
 	elseif #deletes > 0 then
-		local result, err, status = request("POST", "/studio-deletes", { paths = deletes })
+		local result, err, status, code = request("POST", "/studio-deletes", { paths = deletes })
 		if not result then
 			if status == 409 then
 				-- The server also guards against a large delete.  Forget the
@@ -3278,7 +3333,7 @@ local function flushChanges()
 				settled = false
 				initialized = false
 			elseif status ~= 404 then
-				handleRequestError(err, status)
+				handleRequestError(err, status, code)
 				-- Keep the deletes queued and compare everything again.
 				settled = false
 				initialized = false
@@ -3327,10 +3382,10 @@ local function flushChanges()
 			for position = index, math.min(index + 399, #renames) do
 				table.insert(chunk, renames[position])
 			end
-			local result, err, status = request("POST", "/studio-renames", { renames = chunk })
+			local result, err, status, code = request("POST", "/studio-renames", { renames = chunk })
 			if not result then
 				if status ~= 404 then
-					handleRequestError(err, status)
+					handleRequestError(err, status, code)
 					-- The rename is still visible in Studio; compare again.
 					settled = false
 					initialized = false
@@ -3637,7 +3692,7 @@ local function reconcileOnce()
 			return false
 		end
 
-		local plan, err, status = request("POST", "/reconcile", {
+		local plan, err, status, code = request("POST", "/reconcile", {
 			files = chunk,
 			complete = last,
 			skipped = skippedScripts,
@@ -3655,7 +3710,7 @@ local function reconcileOnce()
 				-- the new run's instead of being refused forever.
 				serverEpoch = nil
 			end
-			handleRequestError(err, status)
+			handleRequestError(err, status, code)
 			return false
 		end
 		if not stillCurrent(token, serverAddress) then
@@ -3777,14 +3832,14 @@ function resolveConflict(path, choice)
 	end
 	local token = syncToken
 	local serverAddress = baseUrl
-	local result, err, status = request("POST", "/resolve", body)
+	local result, err, status, code = request("POST", "/resolve", body)
 	if not stillCurrent(token, serverAddress) then
 		-- Syncing was stopped or the address changed while the server was
 		-- answering.  Applying this to Studio would act on an old session.
 		return
 	end
 	if not result then
-		handleRequestError(err, status)
+		handleRequestError(err, status, code)
 		return
 	end
 	if not result.ok then
@@ -3822,7 +3877,7 @@ function decideBulkDelete(remove)
 	bulkDelete = nil
 	local token = syncToken
 	local serverAddress = baseUrl
-	local plan, err, status = request("POST", "/reconcile", {
+	local plan, err, status, code = request("POST", "/reconcile", {
 		files = {},
 		complete = true,
 		confirmDeletes = remove == true,
@@ -3833,7 +3888,7 @@ function decideBulkDelete(remove)
 		return
 	end
 	if not plan then
-		handleRequestError(err, status)
+		handleRequestError(err, status, code)
 		renderReview()
 		return
 	end
@@ -3852,14 +3907,14 @@ end
 local function applyChanges()
 	local token = syncToken
 	local serverAddress = baseUrl
-	local data, err, status = request("GET", "/changes?since=" .. lastRevision)
+	local data, err, status, code = request("GET", "/changes?since=" .. lastRevision)
 	if not stillCurrent(token, serverAddress) then
 		-- A slow response from an old session must not be written into
 		-- Studio or acknowledged to the server now configured.
 		return false, 0
 	end
 	if not data then
-		handleRequestError(err, status)
+		handleRequestError(err, status, code)
 		if status and status >= 500 then
 			-- The server is answering but cannot serve changes; compare again.
 			initialized = false
@@ -4001,6 +4056,10 @@ local function syncLoop(token)
 				end
 				pause = math.max(pause, 2)
 			end
+			if syncStats.busy then
+				-- Another window owns the folder; check back every 5 seconds.
+				pause = math.max(pause, 5)
+			end
 			task.wait(pause)
 		end
 		updateGui()
@@ -4028,6 +4087,8 @@ function startSync()
 	syncStats.scripts = 0
 	syncStats.place = placeIdentity()
 	syncStats.placePrompt = nil
+	syncStats.busy = false
+	syncStats.takeover = false
 	unsent = {}
 	bulkDelete = nil
 	reviewNoticeShown = false
@@ -4180,6 +4241,9 @@ local function diagnosticsText()
 	add("Last synced with: " .. (serverInfo.place ~= "" and serverInfo.place or "(not synced yet)"))
 	add("Waiting to send: " .. unsentCount())
 	add("Needs review: " .. reviewCount())
+	if syncStats.busy then
+		add("Busy: another Studio window is syncing this folder")
+	end
 	add("")
 	add("Recent activity")
 
@@ -4211,6 +4275,13 @@ connectGui(ui.connectButton.MouseButton1Click, function()
 		startSync()
 	end
 	plugin:SetSetting("TetherSyncing", syncing)
+end)
+
+connectGui(ui.takeoverButton.MouseButton1Click, function()
+	-- The next request asks the server to hand this folder to this window.
+	syncStats.takeover = true
+	initialized = false
+	updateGui()
 end)
 
 connectGui(ui.syncAllButton.MouseButton1Click, function()
