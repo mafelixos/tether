@@ -691,7 +691,12 @@ class TetherApp:
         from . import backup
 
         label = self.project or self.folder.root.name or "default"
-        target, count = backup.create_backup(label, self.folder.root)
+        # Hold the lock so the zip is one consistent snapshot, not a mix
+        # of before-and-after a sync write.
+        with self.lock:
+            target, count = backup.create_backup(label, self.folder.root)
+        if count:
+            LOGGER.info("Backup: %s (%d scripts)", target.name, count)
         return {
             "ok": count > 0,
             "project": label,

@@ -179,6 +179,7 @@ local syncStats = {
 	placePrompt = nil,
 	busy = false,
 	takeover = false,
+	backingUp = false,
 }
 -- Local edits the server has not confirmed yet, keyed by script (writes and
 -- renames) or path (deletes).  The queues above are emptied into a request;
@@ -2119,7 +2120,7 @@ function renderReview()
 					bulkDelete.backedUp = result.file or ""
 					renderReview()
 				end
-			end)
+			end, backupButton)
 		end)
 
 		local row = Instance.new("Frame")
@@ -2708,14 +2709,30 @@ end
 -- ``tether backup`` command makes).  Manual only: nothing backs up on its
 -- own, and a backup never deletes anything.  ``done`` gets the server's
 -- answer, or nil when the backup could not be made.
-function backupNow(done)
+function backupNow(done, button)
+	if syncStats.backingUp then
+		-- One backup at a time; a second click would only race the first.
+		return false
+	end
+	syncStats.backingUp = true
+	local originalText = button and button.Text or nil
+	if button then
+		button.Text = "Backing up…"
+	end
+	local function finish(result)
+		syncStats.backingUp = false
+		if button then
+			button.Text = originalText
+		end
+		if done then
+			done(result)
+		end
+	end
 	local result, err, status, code = request("POST", "/backup", {})
 	if not result then
 		handleRequestError(err, status, code)
 		addLog("error", "Couldn't back up")
-		if done then
-			done(nil)
-		end
+		finish(nil)
 		return false
 	end
 	local files = tonumber(result.files) or 0
@@ -2731,9 +2748,7 @@ function backupNow(done)
 				.. "."
 		)
 	end
-	if done then
-		done(result)
-	end
+	finish(result)
 	return true
 end
 
@@ -4146,6 +4161,8 @@ function stopSync()
 	initialized = false
 	unsent = {}
 	syncStats.place = ""
+	syncStats.busy = false
+	syncStats.takeover = false
 	linkState = nil
 	problem = nil
 	lastRevision = 0
@@ -4298,7 +4315,7 @@ connectGui(ui.diagnosticsButton.MouseButton1Click, function()
 end)
 
 connectGui(ui.backupButton.MouseButton1Click, function()
-	backupNow()
+	backupNow(nil, ui.backupButton)
 end)
 
 connectGui(ui.projectPill.MouseButton1Click, function()
