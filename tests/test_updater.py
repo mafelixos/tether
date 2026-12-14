@@ -307,11 +307,13 @@ class CheckCachedTests(unittest.TestCase):
             self.assertEqual(updater.check_cached(config), "1.3.1")
 
     def test_an_old_answer_is_checked_again(self):
+        parts = [int(piece) for piece in updater.VERSION.split(".")]
+        newer = "%d.%d.%d" % (parts[0], parts[1], parts[2] + 1)
         config = {"update_checked": 0, "update_available": ""}
         with mock.patch(
-            "tether.updater.latest_release", return_value={"tag": "v1.3.1"}
+            "tether.updater.latest_release", return_value={"tag": "v" + newer}
         ):
-            self.assertEqual(updater.check_cached(config, max_age=100), "1.3.1")
+            self.assertEqual(updater.check_cached(config, max_age=100), newer)
         self.assertGreater(config["update_checked"], 0)
 
     def test_a_failed_check_keeps_the_previous_answer(self):
