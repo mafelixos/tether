@@ -28,10 +28,13 @@ jobs:
       - name: Install Lua (macOS)
         if: runner.os == 'macOS'
         run: brew install lua
+      - name: Set up MSVC for Lua (Windows)
+        if: runner.os == 'Windows'
+        uses: step-security/msvc-dev-cmd@v1
       - name: Install Lua (Windows)
         if: runner.os == 'Windows'
-        uses: leafo/gh-actions-lua@v10
+        uses: leafo/gh-actions-lua@v13
         with:
-          luaVersion: "5.1"
+          luaVersion: "5.1.5"
       - name: Test
         run: python tests/run.py
